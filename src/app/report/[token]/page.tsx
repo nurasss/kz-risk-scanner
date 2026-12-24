@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { ReportView } from '@/components/ReportView';
+import { getOperatorInfo } from '@/lib/operator';
 import { getReportByToken } from '@/lib/report';
 
 export const dynamic = 'force-dynamic';
@@ -19,5 +20,5 @@ export default async function ReportPage({ params }: { params: { token: string }
   if (!report) {
     notFound();
   }
-  return <ReportView initialReport={report} />;
+  return <ReportView initialReport={report} operator={getOperatorInfo()} />;
 }

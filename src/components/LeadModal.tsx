@@ -2,17 +2,18 @@
 
 import Link from 'next/link';
 import { useState, type FormEvent } from 'react';
-
-const CONSENT_TEXT =
-  'Я даю согласие оператору сервиса ([УКАЗАТЬ НАИМЕНОВАНИЕ ТОО/ИП], [УКАЗАТЬ БИН/ИИН]) на сбор и обработку моих персональных данных (имя и контакт для связи) с целью обратной связи по заявке «Исправить под ключ» сроком до 1 года с возможностью отзыва в любой момент.';
+import type { OperatorInfo } from '@/lib/operator';
 
 export function LeadModal({
   reportToken,
+  operator,
   onClose,
 }: {
   reportToken: string;
+  operator: OperatorInfo;
   onClose: () => void;
 }) {
+  const consentText = `Я даю согласие ${operator.name} (${operator.bin}) на сбор и обработку моих персональных данных (имя и контакт для связи) с целью обратной связи по заявке «Исправить под ключ» сроком до 1 года с возможностью отзыва в любой момент.`;
   const [name, setName] = useState('');
   const [contact, setContact] = useState('');
   const [consentAccepted, setConsentAccepted] = useState(false); // Галочка НЕ стоит заранее
@@ -38,7 +39,7 @@ export function LeadModal({
           name: name.trim(),
           contact: contact.trim(),
           consentAccepted,
-          consentText: CONSENT_TEXT,
+          consentText,
         }),
       });
       const data = await resp.json();
@@ -135,7 +136,7 @@ export function LeadModal({
                   onChange={(e) => setConsentAccepted(e.target.checked)}
                 />
                 <span>
-                  {CONSENT_TEXT}{' '}
+                  {consentText}{' '}
                   <Link href="/consent" target="_blank">
                     Текст согласия
                   </Link>{' '}

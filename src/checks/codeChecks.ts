@@ -388,20 +388,43 @@ function checkPd8(artifact: CrawlArtifact): CheckResult {
   });
 }
 
+function hasFailedContactsPage(artifact: CrawlArtifact): boolean {
+  const contactsFailedInPages = artifact.pages.some(
+    (p) => p.kind === 'contacts' && (p.statusCode === 0 || p.statusCode >= 400)
+  );
+  if (contactsFailedInPages) return true;
+  return artifact.failedUrls.some((f) => /contact|kontakt|контакт|байланыс/i.test(f.url));
+}
+
 function checkPp1(artifact: CrawlArtifact): CheckResult {
   if (artifact.siteType === 'card') return makeResult('pp-1', 'not_applicable');
 
   const readable = getReadablePages(artifact);
   const combined = readable.map((p) => p.text).join(' \n ');
+  const telSource = readable.flatMap((p) => p.telLinks || []).join(' ');
   const contactsPage = readable.find((p) => p.kind === 'contacts') || readable[0];
 
-  const hasPhone = /(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}/.test(combined);
+  const phoneRegex = /(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}/;
+  const hasPhone = phoneRegex.test(combined) || phoneRegex.test(telSource);
+
+  const kzCities =
+    'алматы|астана|нур-султан|шымкент|караганда|қарағанды|актобе|ақтөбе|атырау|актау|ақтау|павлодар|костанай|қостанай|тараз|уральск|орал|усть-каменогорск|өскемен|семей|кызылорда|қызылорда|петропавловск|кокшетау|көкшетау|туркестан|түркістан|талдыкорган|талдықорған';
+
   const hasAddress =
-    /(г\.\s*(алматы|астана|шымкент|караганда|актобе|атырау|актау|павлодар|костанай|тараз|уральск|усть-каменогорск|семей|кызылорда|петропавловск|кокшетау|туркестан|талдыкорган)|ул\.|улица|пр\.|проспект|мкр\.|микрорайон|дом\s+\d+|д\.\s*\d+|офис\s+\d+|көшесі|даңғылы|мекенжай)/i.test(
+    new RegExp(`г\\.\\s*(${kzCities})`, 'i').test(combined) ||
+    new RegExp(`(${kzCities})[,\\s]+[а-яёәғқңөұүһіa-z0-9\\-\\s]{2,40}\\s+\\d{1,4}`, 'i').test(combined) ||
+    /(ул\.|улица|пр\.|проспект|мкр\.|микрорайон|дом\s+\d+|д\.\s*\d+|офис\s+\d+|көшесі|даңғылы|мекенжай|үй\s*\d+)/i.test(
       combined
     );
 
   if (!hasPhone || !hasAddress) {
+    if (hasFailedContactsPage(artifact)) {
+      return makeResult('pp-1', 'cannot_verify', {
+        summary: 'Страница «Контакты» не открылась или вернула ошибку сервера — проверить сведения о продавце невозможно.',
+        pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+        pagesChecked: artifact.visitedUrls,
+      });
+    }
     const missing = [!hasAddress ? 'фактический адрес' : null, !hasPhone ? 'телефон' : null]
       .filter(Boolean)
       .join(' и ');
@@ -428,6 +451,13 @@ function checkPp1(artifact: CrawlArtifact): CheckResult {
     );
 
   if (!hasEntityName || !hasSchedule || !hasBinIin) {
+    if (hasFailedContactsPage(artifact)) {
+      return makeResult('pp-1', 'cannot_verify', {
+        summary: 'Страница «Контакты» вернула ошибку — не удалось проверить все сведения о продавце.',
+        pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+        pagesChecked: artifact.visitedUrls,
+      });
+    }
     const missing = [
       !hasEntityName ? 'наименование (ТОО/ИП)' : null,
       !hasSchedule ? 'режим работы' : null,
@@ -453,12 +483,18 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
   const combined = readable.map((p) => `${p.text} ${p.links.map((l) => l.href).join(' ')}`).join(' \n ');
   const contactsPage = readable.find((p) => p.kind === 'contacts') || readable[0];
 
-  // Cyrillic-safe regex: catches "в сфере защиты прав потребителей", "по защите прав потребителей", etc.
   const authorityRegex =
     /(комитет\s+по\s+защите\s+прав\s+потребителей|защит[а-яё]*\s+прав\s+потребителей|eotinish|gov\.kz\/memleket\/entities\/mti|qaztutynushy|тұтынушылардың\s+құқықтарын\s+қорғау)/i;
   const match = combined.match(authorityRegex);
 
   if (!match) {
+    if (hasFailedContactsPage(artifact)) {
+      return makeResult('pp-2', 'cannot_verify', {
+        summary: 'Страница «Контакты» вернула ошибку — проверить раздел о защите прав потребителей невозможно.',
+        pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+        pagesChecked: artifact.visitedUrls,
+      });
+    }
     return makeResult('pp-2', 'risk', {
       summary: 'На сайте нет контактов уполномоченного органа по защите прав потребителей и ссылки на его сайт.',
       pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,

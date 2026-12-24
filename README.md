@@ -13,12 +13,14 @@
 
 ## Быстрый запуск в production (VPS в РК от 4 ГБ RAM)
 
-1. Скопируйте `.env.example` в `.env` и заполните `POSTGRES_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `IP_HASH_SALT` и при необходимости `AI_API_KEY`.
-2. Запустите стек:
+1. Скопируйте `.env.example` в `.env` и заполните `POSTGRES_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`, `IP_HASH_SALT`, реальные `OPERATOR_*` и при необходимости `AI_API_KEY`.
+2. Поставьте перед `web` обратный прокси (nginx или Caddy) и включите в `.env`:
+   `TRUST_PROXY=true` (и `REAL_IP_HEADER` / `TRUSTED_PROXY_HOPS`), чтобы лимит «3 проверки в сутки с одного IP» считался по реальному IP каждого посетителя, а не общим на всех.
+3. Запустите стек:
    ```bash
    docker compose up -d --build
    ```
-3. Проверьте здоровье:
+4. Проверьте здоровье:
    ```bash
    curl http://localhost:3000/api/health
    ```

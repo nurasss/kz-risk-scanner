@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { LeadModal } from './LeadModal';
+import type { OperatorInfo } from '@/lib/operator';
 import type { CheckResult, CheckStatus, OwnerAnswerValue, ScanReportResponse } from '@/lib/types';
 
 const STATUS_LABEL: Record<CheckStatus, string> = {
@@ -99,7 +100,13 @@ function CheckCard({ item }: { item: CheckResult }) {
   );
 }
 
-export function ReportView({ initialReport }: { initialReport: ScanReportResponse }) {
+export function ReportView({
+  initialReport,
+  operator,
+}: {
+  initialReport: ScanReportResponse;
+  operator: OperatorInfo;
+}) {
   const [report, setReport] = useState<ScanReportResponse>(initialReport);
   const [leadOpen, setLeadOpen] = useState(false);
   const [draftAnswers, setDraftAnswers] = useState<Record<string, OwnerAnswerValue>>(() => {
@@ -397,7 +404,11 @@ export function ReportView({ initialReport }: { initialReport: ScanReportRespons
       )}
 
       {leadOpen && (
-        <LeadModal reportToken={report.reportToken} onClose={() => setLeadOpen(false)} />
+        <LeadModal
+          reportToken={report.reportToken}
+          operator={operator}
+          onClose={() => setLeadOpen(false)}
+        />
       )}
     </div>
   );

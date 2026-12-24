@@ -438,6 +438,122 @@ describe('Regression tests for review findings (items 3-8)', () => {
     });
     assert.equal((await runAllChecks(realLicense)).find((r) => r.checkId === 'rk-1')?.status, 'ok');
   });
+
+  it('round2 item 3: handles 500 contacts page, address without г./ул., and tel: link phone', async () => {
+    const failedContacts = makeBaseArtifact({
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Главная',
+          text: 'Каталог товаров и доставка. Цена 15 000 ₸.',
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+        {
+          url: 'https://example.kz/contacts',
+          finalUrl: 'https://example.kz/contacts',
+          statusCode: 500,
+          kind: 'contacts',
+          title: '500 Error',
+          text: 'Internal Server Error',
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    const fcResults = await runAllChecks(failedContacts);
+    assert.equal(fcResults.find((r) => r.checkId === 'pp-1')?.status, 'cannot_verify');
+    assert.equal(fcResults.find((r) => r.checkId === 'pp-2')?.status, 'cannot_verify');
+
+    const bareAddrAndTel = makeBaseArtifact({
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Контакты',
+          text: 'ТОО Алма БИН 240140000123. Алматы, Абая 10. Режим работы пн-пт 09:00-18:00. Позвонить нам.',
+          telLinks: ['+77015551234'],
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    const btResults = await runAllChecks(bareAddrAndTel);
+    assert.equal(btResults.find((r) => r.checkId === 'pp-1')?.status, 'ok');
+  });
+
+  it('round2 critical: real crawlSite executes page.evaluate without __name error', async (t) => {
+    const { chromium } = await import('playwright');
+    const fs = await import('node:fs');
+    const execPath = chromium.executablePath();
+    if (!fs.existsSync(execPath)) {
+      t.skip('Chromium binary not installed in this environment');
+      return;
+    }
+
+    const http = await import('node:http');
+    const { crawlSite } = await import('../src/lib/crawler');
+
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (req.url === '/contacts') {
+        res.end(`<!doctype html><html lang="ru"><body>
+          <h1>Контакты</h1>
+          <p>ТОО Тест БИН 240140000123. Алматы, Абая 10. Пн-Пт 09:00-18:00.</p>
+          <a href="tel:+77015551234">Позвонить</a>
+        </body></html>`);
+        return;
+      }
+      res.end(`<!doctype html><html lang="ru"><body>
+        <button>ҚАЗ</button><button>РУС</button>
+        <p>Услуги компании. Цена 10 000 ₸.</p>
+        <a href="/contacts">Контакты</a>
+        <form><input type="tel" name="phone" placeholder="Телефон"><button type="submit">Отправить</button></form>
+      </body></html>`);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+    try {
+      const artifact = await crawlSite({
+        url: `http://127.0.0.1:${port}/`,
+        siteType: 'service',
+        isLicensed: false,
+        maxPages: 3,
+        requestDelayMs: 50,
+        allowPrivate: true,
+        takeScreenshots: false,
+      });
+
+      assert.ok(artifact.pages.length >= 2, `Ожидали >= 2 страниц, получили ${artifact.pages.length}`);
+      assert.equal(artifact.pages[0].hasKazakhVersionLink, true);
+      assert.equal(artifact.formsCount, 1);
+      const contacts = artifact.pages.find((p) => p.url.endsWith('/contacts'));
+      assert.ok(contacts?.telLinks?.includes('+77015551234'));
+      assert.equal(artifact.failedUrls.length, 0, `Ошибки обхода: ${JSON.stringify(artifact.failedUrls)}`);
+    } finally {
+      server.close();
+    }
+  });
 });
 
 describe('Checks engine (11 code + 4 AI)', () => {

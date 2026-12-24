@@ -120,6 +120,7 @@ export interface ScannedPage {
   html?: string;
   forms: ScannedForm[];
   links: Array<{ href: string; text: string }>;
+  telLinks?: string[];
   screenshotKey?: string | null;
   screenshotBase64?: string | null;
   hasCartOrCheckout: boolean;

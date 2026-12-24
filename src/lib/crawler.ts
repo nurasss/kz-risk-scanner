@@ -134,6 +134,7 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
   html: string;
   forms: ScannedForm[];
   links: Array<{ href: string; text: string }>;
+  telLinks: string[];
   hasCartOrCheckout: boolean;
   hasKazakhVersionLink: boolean;
   hasRussianVersionLink: boolean;
@@ -149,9 +150,17 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
       const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120000);
       const html = (document.documentElement?.outerHTML || '').slice(0, 300000);
 
-      const links = Array.from(document.querySelectorAll('a[href]'))
+      const rawAnchors = Array.from(document.querySelectorAll('a[href]'));
+      const telLinks = rawAnchors
+        .map((a) => (a.getAttribute('href') || '').trim())
+        .filter((h) => /^tel:/i.test(h))
+        .map((h) => h.replace(/^tel:/i, '').trim())
+        .filter(Boolean);
+
+      const links = rawAnchors
         .map((a) => {
           const rawHref = a.getAttribute('href') || '';
+          if (/^(tel|mailto|javascript):/i.test(rawHref)) return { href: '', text: '' };
           let abs = rawHref;
           try {
             abs = new URL(rawHref, pageUrl).toString();
@@ -420,6 +429,7 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
         html,
         forms,
         links,
+        telLinks,
         hasCartOrCheckout,
         hasKazakhVersionLink,
         hasRussianVersionLink,
@@ -492,6 +502,10 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
       ignoreHTTPSErrors: true,
       javaScriptEnabled: true,
     });
+
+    // CRITICAL: tsx/esbuild injects __name() helper into named functions passed to page.evaluate.
+    // Define it in every page context before any evaluation runs.
+    await context.addInitScript({ content: 'globalThis.__name = (f) => f;' });
 
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
@@ -594,21 +608,33 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
       }
 
       try {
-        // Preflight redirect chain with safeFetch so SSRF redirects are rejected BEFORE Chromium even renders them
-        const preflight = await safeFetch(
-          item.url,
-          { method: 'GET', headers: { 'User-Agent': userAgent } },
-          { timeoutMs: 12000, maxRedirects: 5, allowPrivate }
-        );
-        const safeNavUrl = preflight.finalUrl;
-        await assertPublicUrl(safeNavUrl, { allowPrivate });
-
-        // Cancel preflight body stream to save bandwidth
+        // Preflight redirect chain with safeFetch so SSRF redirects are rejected early.
+        // On non-SSRF errors (e.g. expired/self-signed TLS certificate), let Chromium load the URL
+        // with ignoreHTTPSErrors: true while CDP Fetch still blocks every redirect hop to private IPs.
+        let safeNavUrl = item.url;
+        let preflightStatus: number | undefined;
         try {
-          await preflight.response.body?.cancel();
-        } catch {
-          // ignore
+          const preflight = await safeFetch(
+            item.url,
+            { method: 'GET', headers: { 'User-Agent': userAgent } },
+            { timeoutMs: 12000, maxRedirects: 5, allowPrivate }
+          );
+          safeNavUrl = preflight.finalUrl;
+          preflightStatus = preflight.response.status;
+          try {
+            await preflight.response.body?.cancel();
+          } catch {
+            // ignore
+          }
+        } catch (preflightErr) {
+          if (preflightErr instanceof SsrfBlockedError) {
+            throw preflightErr;
+          }
+          // Non-SSRF failure (likely broken TLS / self-signed cert) -> let Chromium open it directly
+          safeNavUrl = item.url;
         }
+
+        await assertPublicUrl(safeNavUrl, { allowPrivate });
 
         const response = await page.goto(safeNavUrl, {
           waitUntil: 'domcontentloaded',
@@ -618,12 +644,12 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
         const finalUrl = page.url();
         await assertPublicUrl(finalUrl, { allowPrivate });
 
-        // If home redirected site.kz -> www.site.kz (or http -> https), adopt the new canonical origin!
-        if (item.kind === 'home' && isSameSiteUrl(finalUrl, normalizedUrl)) {
+        // If home redirected (site.kz -> www.site.kz OR moved to another public domain), adopt the new origin
+        if (item.kind === 'home' && /^https?:\/\//i.test(finalUrl)) {
           effectiveBaseUrl = new URL(finalUrl).origin;
         }
 
-        const statusCode = response?.status() ?? preflight.response.status ?? 200;
+        const statusCode = response?.status() ?? preflightStatus ?? 200;
 
         await page.waitForTimeout(700);
 
@@ -661,6 +687,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
           html: data.html,
           forms: data.forms,
           links: data.links.slice(0, 150),
+          telLinks: data.telLinks,
           screenshotKey,
           screenshotBase64,
           hasCartOrCheckout: data.hasCartOrCheckout,

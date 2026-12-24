@@ -105,13 +105,15 @@ export async function POST(req: NextRequest) {
     const reportToken = generateReportToken();
 
     // 3. 1-hour cache check: NEVER leak the previous user's report_token or owner_answers!
-    // Clone only the automated scan results into a brand-new scan row with its own secret token.
+    // Preserve original created_at/completed_at so 1-hour cache and 30-day retention expire cleanly.
     const cachedCompleted = await query<{
       id: string;
       pages_visited: unknown;
       trackers_found: unknown;
+      created_at: Date;
+      completed_at: Date | null;
     }>(
-      `SELECT id, pages_visited, trackers_found
+      `SELECT id, pages_visited, trackers_found, created_at, completed_at
        FROM scans
        WHERE normalized_url = $1
          AND site_type = $2
@@ -129,8 +131,8 @@ export async function POST(req: NextRequest) {
         `INSERT INTO scans (
            report_token, url, normalized_url, site_type, is_licensed,
            rules_version, status, progress, requester_ip_hash,
-           pages_visited, trackers_found, completed_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,'completed',100,$7,$8,$9,NOW())
+           pages_visited, trackers_found, created_at, completed_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,'completed',100,$7,$8,$9,$10,$11)
          RETURNING id`,
         [
           reportToken,
@@ -142,6 +144,8 @@ export async function POST(req: NextRequest) {
           ipHash,
           JSON.stringify(source.pages_visited || []),
           JSON.stringify(source.trackers_found || []),
+          source.created_at,
+          source.completed_at ?? source.created_at,
         ]
       );
       const newScanId = cloneRes.rows[0].id;
@@ -149,10 +153,10 @@ export async function POST(req: NextRequest) {
       await query(
         `INSERT INTO scan_results (
            scan_id, check_id, status, summary, page_url, quote, screenshot_key,
-           steps, fine_info, checked_by, evidence_verified, pages_checked, ai_mode
+           steps, fine_info, checked_by, evidence_verified, pages_checked, ai_mode, created_at
          )
          SELECT $1, check_id, status, summary, page_url, quote, screenshot_key,
-                steps, fine_info, checked_by, evidence_verified, pages_checked, ai_mode
+                steps, fine_info, checked_by, evidence_verified, pages_checked, ai_mode, created_at
          FROM scan_results
          WHERE scan_id = $2`,
         [newScanId, source.id]
