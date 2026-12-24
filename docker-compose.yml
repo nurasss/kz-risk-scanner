@@ -80,6 +80,15 @@ services:
       RATE_LIMIT_PER_IP_PER_DAY: ${RATE_LIMIT_PER_IP_PER_DAY:-3}
       SCAN_CACHE_TTL_MINUTES: ${SCAN_CACHE_TTL_MINUTES:-60}
       IP_HASH_SALT: ${IP_HASH_SALT:-change-this-random-salt-in-production}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      SHOW_UNCONFIRMED_FINES: ${SHOW_UNCONFIRMED_FINES:-false}
+      OPERATOR_NAME: ${OPERATOR_NAME:-}
+      OPERATOR_BIN: ${OPERATOR_BIN:-}
+      OPERATOR_ADDRESS: ${OPERATOR_ADDRESS:-}
+      OPERATOR_PHONE: ${OPERATOR_PHONE:-}
+      OPERATOR_EMAIL: ${OPERATOR_EMAIL:-}
+      OPERATOR_HOURS: ${OPERATOR_HOURS:-}
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,6 +98,7 @@ services:
       - db_net
       - queue_net
       - storage_net
+      - egress_net
 
   finalizer:
     build:

@@ -70,11 +70,21 @@ export function getOwnerQuestions(): OwnerQuestionRule[] {
   return cachedQuestions;
 }
 
-export function calculateFineForRule(rule: CheckRule): CalculatedFine | null {
+export function calculateFineForRule(
+  rule: CheckRule,
+  options: { includeUnconfirmed?: boolean } = {}
+): CalculatedFine | null {
   if (!rule.fineCode) return null;
   const cfg = getRulesConfig();
   const fine = cfg.fines[rule.fineCode];
   if (!fine) return null;
+
+  const allowUnconfirmed =
+    options.includeUnconfirmed ?? process.env.SHOW_UNCONFIRMED_FINES === 'true';
+  if (!fine.confirmedByLawyer && !allowUnconfirmed) {
+    return null;
+  }
+
   const mrp = getMrpKzt();
   return {
     article: fine.article,

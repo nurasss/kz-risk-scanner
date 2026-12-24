@@ -99,6 +99,8 @@ export interface ScannedForm {
   checkboxCount: number;
   checkboxPrechecked: boolean;
   checkboxLabels: string[];
+  hasConsentCheckbox?: boolean;
+  consentCheckboxPrechecked?: boolean;
   hasConsentLink: boolean;
   consentLinkHref: string | null;
   consentLinkText: string | null;

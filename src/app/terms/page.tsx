@@ -1,4 +1,7 @@
 import type { Metadata } from 'next';
+import { getOperatorInfo } from '@/lib/operator';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Условия оказания услуг (публичная оферта)',
@@ -6,13 +9,14 @@ export const metadata: Metadata = {
 };
 
 export default function TermsPage() {
+  const op = getOperatorInfo();
   return (
     <div className="container legal-page">
       <h1>Условия оказания услуг (публичная оферта)</h1>
       <p>
-        Настоящие условия регулируют порядок использования сервиса предварительной проверки сайтов
-        ТОО «KZ Risk Scanner» (БИН 260140000000) в соответствии с законодательством Республики
-        Казахстан, включая Закон № 544-II «О регулировании торговой деятельности».
+        Настоящие условия регулируют порядок использования сервиса предварительной проверки сайтов{' '}
+        {op.name} ({op.bin}) в соответствии с законодательством Республики Казахстан, включая Закон
+        № 544-II «О регулировании торговой деятельности».
       </p>
 
       <h2>1. Предмет и характер сервиса</h2>

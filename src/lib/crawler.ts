@@ -27,6 +27,20 @@ const TRACKER_PATTERNS: Array<{ name: string; category: string; regex: RegExp }>
   { name: 'TikTok Pixel', category: 'Реклама', regex: /analytics\.tiktok\.com|ttq\./i },
 ];
 
+function stripWww(host: string): string {
+  return host.toLowerCase().replace(/^www\./, '');
+}
+
+function isSameSiteUrl(candidateUrl: string, baseUrl: string): boolean {
+  try {
+    const a = new URL(candidateUrl);
+    const b = new URL(baseUrl);
+    return stripWww(a.hostname) === stripWww(b.hostname);
+  } catch {
+    return false;
+  }
+}
+
 function classifyPageKind(urlStr: string, linkText = ''): ScannedPage['kind'] {
   const combined = `${urlStr} ${linkText}`.toLowerCase();
   if (/\.pdf(\?|$)/i.test(urlStr)) return 'pdf';
@@ -126,6 +140,11 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
 }> {
   return page.evaluate(
     ({ pageUrl, foreignPatterns }) => {
+      const CONSENT_RE =
+        /(соглас|персональн|политик|конфиденциал|келісім|құпия|privacy|consent|обработк[а-яё]*\s+данн)/i;
+      const NON_CONSENT_RE =
+        /^(запомнить\s+меня|запомнить|remember\s+me|remember|не\s+выходить|keep\s+me\s+signed\s+in)$/i;
+
       const title = document.title || '';
       const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 120000);
       const html = (document.documentElement?.outerHTML || '').slice(0, 300000);
@@ -143,50 +162,115 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
         })
         .filter((l) => l.href.startsWith('http://') || l.href.startsWith('https://'));
 
-      const formEls = Array.from(document.querySelectorAll('form'));
-      const forms = formEls.map((form) => {
-        const rawAction = form.getAttribute('action') || pageUrl;
-        let absAction = pageUrl;
-        try {
-          absAction = new URL(rawAction, pageUrl).toString();
-        } catch {
-          absAction = rawAction;
-        }
-        const method = (form.getAttribute('method') || 'GET').toUpperCase();
+      function getCheckboxLabel(cb: HTMLInputElement): string {
+        const id = cb.getAttribute('id') || '';
+        const lbl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : cb.closest('label');
+        return (lbl?.textContent || cb.parentElement?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240);
+      }
 
-        const inputs = Array.from(form.querySelectorAll('input, textarea, select'));
-        const fields = inputs.map((el) => {
-          const id = el.getAttribute('id') || '';
-          const labelEl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : el.closest('label');
+      function getNearbyConsentContext(container: Element): {
+        extraText: string;
+        extraLinks: Array<{ href: string; text: string }>;
+        extraCheckboxes: HTMLInputElement[];
+      } {
+        const parts: string[] = [];
+        const extraLinks: Array<{ href: string; text: string }> = [];
+        const extraCheckboxes: HTMLInputElement[] = [];
+
+        // Check up to 2 immediate following siblings (common pattern: <form>...</form><p>Нажимая кнопку...</p>)
+        let sib = container.nextElementSibling;
+        for (let i = 0; i < 2 && sib; i++) {
+          const t = (sib.textContent || '').replace(/\s+/g, ' ').trim();
+          if (t && t.length <= 500 && CONSENT_RE.test(t)) {
+            parts.push(t);
+            extraLinks.push(
+              ...Array.from(sib.querySelectorAll('a[href]')).map((a) => ({
+                href: a.getAttribute('href') || '',
+                text: (a.textContent || '').replace(/\s+/g, ' ').trim(),
+              }))
+            );
+            extraCheckboxes.push(
+              ...(Array.from(sib.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[])
+            );
+          }
+          sib = sib.nextElementSibling;
+        }
+
+        // Also check parent container text if small and clearly wraps the form + disclaimer
+        const parent = container.parentElement;
+        if (parent && parent.tagName !== 'BODY' && parent.tagName !== 'MAIN') {
+          const pt = (parent.textContent || '').replace(/\s+/g, ' ').trim();
+          if (pt.length <= 900 && CONSENT_RE.test(pt)) {
+            parts.push(pt.slice(0, 450));
+            extraLinks.push(
+              ...Array.from(parent.querySelectorAll('a[href]')).map((a) => ({
+                href: a.getAttribute('href') || '',
+                text: (a.textContent || '').replace(/\s+/g, ' ').trim(),
+              }))
+            );
+          }
+        }
+
+        return { extraText: parts.join(' '), extraLinks, extraCheckboxes };
+      }
+
+      function buildFormInfo(el: Element, rawAction: string, method: string, isWidget = false): ScannedForm | null {
+        const inputs = Array.from(el.querySelectorAll('input, textarea, select'));
+        const fields = inputs.map((inp) => {
+          const id = inp.getAttribute('id') || '';
+          const labelEl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : inp.closest('label');
           return {
-            tag: el.tagName.toLowerCase(),
-            type: (el.getAttribute('type') || 'text').toLowerCase(),
-            name: el.getAttribute('name') || '',
-            placeholder: el.getAttribute('placeholder') || '',
+            tag: inp.tagName.toLowerCase(),
+            type: (inp.getAttribute('type') || (inp.tagName.toLowerCase() === 'textarea' ? 'textarea' : 'text')).toLowerCase(),
+            name: inp.getAttribute('name') || '',
+            placeholder: inp.getAttribute('placeholder') || '',
             label: (labelEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120),
-            required: el.hasAttribute('required'),
+            required: inp.hasAttribute('required'),
           };
         });
 
-        const checkboxes = Array.from(form.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
-        const checkboxPrechecked = checkboxes.some((cb) => cb.checked || cb.hasAttribute('checked'));
-        const checkboxLabels = checkboxes.map((cb) => {
-          const id = cb.getAttribute('id') || '';
-          const lbl = id ? document.querySelector(`label[for="${CSS.escape(id)}"]`) : cb.closest('label');
-          return (lbl?.textContent || cb.parentElement?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+        // Exclude search bars early
+        const nonSubmit = fields.filter((f) => !['submit', 'button', 'hidden', 'image', 'reset'].includes(f.type));
+        if (!isWidget && el.getAttribute('role') === 'search') return null;
+        if (
+          nonSubmit.length > 0 &&
+          nonSubmit.every((f) => {
+            const fSig = `${f.type} ${f.name} ${f.placeholder} ${f.label}`.toLowerCase();
+            return f.type === 'search' || /(search|поиск|іздеу|найти|^q$|\bquery\b)/i.test(fSig);
+          })
+        ) {
+          return null;
+        }
+
+        const nearby = getNearbyConsentContext(el);
+        const insideCheckboxes = Array.from(el.querySelectorAll('input[type="checkbox"]')) as HTMLInputElement[];
+        const allCheckboxes = [...insideCheckboxes, ...nearby.extraCheckboxes];
+        const checkboxLabels = allCheckboxes.map(getCheckboxLabel);
+
+        const consentCheckboxes = allCheckboxes.filter((cb, idx) => {
+          const lbl = (checkboxLabels[idx] || '').trim();
+          if (!lbl || NON_CONSENT_RE.test(lbl)) return false;
+          return CONSENT_RE.test(lbl);
         });
 
-        const formLinks = Array.from(form.querySelectorAll('a[href]')).map((a) => ({
+        const hasConsentCheckbox = consentCheckboxes.length > 0;
+        const consentCheckboxPrechecked = consentCheckboxes.some((cb) => cb.checked || cb.hasAttribute('checked'));
+        const checkboxPrechecked = allCheckboxes.some((cb) => cb.checked || cb.hasAttribute('checked'));
+
+        const insideLinks = Array.from(el.querySelectorAll('a[href]')).map((a) => ({
           href: a.getAttribute('href') || '',
           text: (a.textContent || '').replace(/\s+/g, ' ').trim(),
         }));
-        const consentLink = formLinks.find((l) =>
-          /соглас|политик|конфиденциал|персональн|privacy|consent|келісім|құпия/i.test(`${l.text} ${l.href}`)
-        );
+        const allLinks = [...insideLinks, ...nearby.extraLinks];
+        const consentLink = allLinks.find((l) => CONSENT_RE.test(`${l.text} ${l.href}`));
 
-        const surroundingText = (form.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 600);
-        const iframeSrcs = Array.from(form.querySelectorAll('iframe[src]')).map((i) => i.getAttribute('src') || '').join(' ');
-        const checkTarget = `${absAction} ${iframeSrcs}`;
+        const baseText = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 600);
+        const surroundingText = `${baseText} ${nearby.extraText}`.replace(/\s+/g, ' ').trim().slice(0, 1000);
+
+        const iframeSrcs = Array.from(el.querySelectorAll('iframe[src]'))
+          .map((i) => i.getAttribute('src') || '')
+          .join(' ');
+        const checkTarget = `${rawAction} ${iframeSrcs}`;
 
         let foreignServiceName: string | null = null;
         for (const fp of foreignPatterns) {
@@ -196,19 +280,20 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
           }
         }
 
-        const submitsOverHttp =
-          pageUrl.startsWith('http://') || absAction.startsWith('http://');
+        const submitsOverHttp = pageUrl.startsWith('http://') || rawAction.startsWith('http://');
 
         return {
           pageUrl,
-          action: absAction,
+          action: rawAction,
           method,
           fields,
           surroundingText,
-          hasCheckbox: checkboxes.length > 0,
-          checkboxCount: checkboxes.length,
+          hasCheckbox: allCheckboxes.length > 0,
+          checkboxCount: allCheckboxes.length,
           checkboxPrechecked,
           checkboxLabels,
+          hasConsentCheckbox,
+          consentCheckboxPrechecked,
           hasConsentLink: Boolean(consentLink),
           consentLinkHref: consentLink ? consentLink.href : null,
           consentLinkText: consentLink ? consentLink.text : null,
@@ -217,25 +302,72 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
           submitsOverHttp,
           snippet: surroundingText.slice(0, 220),
         };
+      }
+
+      const forms: ScannedForm[] = [];
+
+      // 1. Standard <form> elements
+      for (const form of Array.from(document.querySelectorAll('form'))) {
+        const rawAction = form.getAttribute('action') || pageUrl;
+        let absAction = pageUrl;
+        try {
+          absAction = new URL(rawAction, pageUrl).toString();
+        } catch {
+          absAction = rawAction;
+        }
+        const info = buildFormInfo(form, absAction, (form.getAttribute('method') || 'GET').toUpperCase(), false);
+        if (info) forms.push(info);
+      }
+
+      // 2. Form-less JS/SPA lead widgets (inputs NOT inside any <form>, grouped in a container with a button)
+      const orphanInputs = Array.from(document.querySelectorAll('input, textarea')).filter((inp) => {
+        if (inp.closest('form')) return false;
+        const type = (inp.getAttribute('type') || 'text').toLowerCase();
+        if (['search', 'hidden', 'submit', 'button', 'checkbox', 'radio', 'reset', 'image'].includes(type)) {
+          return false;
+        }
+        const sig = `${type} ${inp.getAttribute('name') || ''} ${inp.getAttribute('placeholder') || ''}`.toLowerCase();
+        return (
+          type === 'email' ||
+          type === 'tel' ||
+          /(phone|tel|телефон|email|e-?mail|почта|name|имя|фио|контакт|иин|iin)/i.test(sig)
+        );
       });
 
-      // Also detect standalone embedded foreign form iframes (Google Forms, Typeform, etc.)
-      const iframes = Array.from(document.querySelectorAll('iframe[src]'));
-      for (const iframe of iframes) {
+      const seenWidgetContainers = new Set<Element>();
+      for (const inp of orphanInputs) {
+        let container: Element | null = inp.parentElement;
+        while (container && container.tagName !== 'BODY' && container.tagName !== 'HTML') {
+          const hasButton = container.querySelector('button, [role="button"], input[type="submit"], input[type="button"]');
+          if (hasButton) break;
+          container = container.parentElement;
+        }
+        if (!container || container.tagName === 'BODY' || seenWidgetContainers.has(container)) continue;
+        seenWidgetContainers.add(container);
+
+        const info = buildFormInfo(container, pageUrl, 'JS_WIDGET', true);
+        if (info) forms.push(info);
+      }
+
+      // 3. Standalone embedded foreign form iframes (Google Forms, Typeform, etc.)
+      for (const iframe of Array.from(document.querySelectorAll('iframe[src]'))) {
         const src = iframe.getAttribute('src') || '';
         for (const fp of foreignPatterns) {
           if (new RegExp(fp.source, 'i').test(src)) {
+            const pText = (iframe.parentElement?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400);
             forms.push({
               pageUrl,
               action: src,
               method: 'EMBED',
               fields: [{ tag: 'iframe', type: 'embed', name: fp.name, placeholder: '', label: fp.name, required: false }],
-              surroundingText: (iframe.parentElement?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 400),
+              surroundingText: pText,
               hasCheckbox: false,
               checkboxCount: 0,
               checkboxPrechecked: false,
               checkboxLabels: [],
-              hasConsentLink: /соглас|политик|privacy|consent/i.test(iframe.parentElement?.textContent || ''),
+              hasConsentCheckbox: false,
+              consentCheckboxPrechecked: false,
+              hasConsentLink: CONSENT_RE.test(pText),
               consentLinkHref: null,
               consentLinkText: null,
               isForeignService: true,
@@ -253,13 +385,34 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
         /в корзину|оформить заказ|перейти к оплате|онлайн-оплата|checkout|add to cart/i.test(lowerText) ||
         Boolean(document.querySelector('[class*="cart" i], [id*="cart" i], [class*="checkout" i]'));
 
-      const langLinkTexts = links.map((l) => `${l.text} ${l.href}`.toLowerCase());
-      const hasKazakhVersionLink = langLinkTexts.some(
-        (s) => /\b(қаз|kz|kk)\b/.test(s) || /\/(kz|kk)(\/|$|\?)/.test(s)
-      );
-      const hasRussianVersionLink = langLinkTexts.some(
-        (s) => /\b(рус|ru)\b/.test(s) || /\/ru(\/|$|\?)/.test(s)
-      );
+      // Strict language switcher detection: NEVER match ".kz" in the domain hostname!
+      const hasKazakhVersionLink = links.some((l) => {
+        const t = l.text.trim().toLowerCase();
+        if (/^(қаз|қазақша|қз|kz|kaz|kk|kazakh)$/.test(t)) return true;
+        try {
+          const u = new URL(l.href);
+          if (/^\/(kz|kk|kaz)(\/|$)/i.test(u.pathname)) return true;
+          const langParam = (u.searchParams.get('lang') || u.searchParams.get('locale') || '').toLowerCase();
+          if (['kz', 'kk', 'kaz'].includes(langParam)) return true;
+        } catch {
+          // ignore
+        }
+        return false;
+      });
+
+      const hasRussianVersionLink = links.some((l) => {
+        const t = l.text.trim().toLowerCase();
+        if (/^(рус|русский|ру|ru|rus|russian)$/.test(t)) return true;
+        try {
+          const u = new URL(l.href);
+          if (/^\/(ru|rus)(\/|$)/i.test(u.pathname)) return true;
+          const langParam = (u.searchParams.get('lang') || u.searchParams.get('locale') || '').toLowerCase();
+          if (['ru', 'rus'].includes(langParam)) return true;
+        } catch {
+          // ignore
+        }
+        return false;
+      });
 
       return {
         title,
@@ -296,7 +449,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
 
   // 1. SSRF check before opening browser
   const initialCheck = await assertPublicUrl(normalizedUrl, { allowPrivate });
-  const origin = initialCheck.url.origin;
+  let effectiveBaseUrl = initialCheck.url.origin;
   const host = initialCheck.url.hostname;
 
   await options.onProgress?.(5, 'Проверка адреса и сертификата');
@@ -304,7 +457,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
   const [tlsInfo, serverGeo, robotsRules] = await Promise.all([
     inspectTlsCertificate(normalizedUrl),
     lookupServerGeo(initialCheck.resolvedIps[0] || null, host),
-    fetchRobotsTxt(origin, userAgent, allowPrivate),
+    fetchRobotsTxt(effectiveBaseUrl, userAgent, allowPrivate),
   ]);
 
   const pages: ScannedPage[] = [];
@@ -336,38 +489,60 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
     const context = await browser.newContext({
       userAgent,
       viewport: { width: 1366, height: 900 },
-      ignoreHTTPSErrors: true, // so we can inspect expiring/invalid certs instead of crashing
+      ignoreHTTPSErrors: true,
       javaScriptEnabled: true,
     });
 
     const page = await context.newPage();
     page.setDefaultTimeout(15000);
 
-    // CRITICAL: Block ALL form submissions, POST/PUT/DELETE/PATCH requests, and SSRF targets
+    // 2. CRITICAL: CDP Fetch interception fires on EVERY redirect hop (unlike page.route alone!).
+    // Blocks SSRF targets (including redirect-to-localhost/metadata) AND blocks all form submissions.
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('Fetch.enable', {
+      patterns: [{ urlPattern: '*', requestStage: 'Request' }],
+    });
+
+    cdp.on('Fetch.requestPaused', async (event) => {
+      const reqUrl = event.request.url;
+      const method = (event.request.method || 'GET').toUpperCase();
+
+      try {
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
+          await cdp.send('Fetch.failRequest', {
+            requestId: event.requestId,
+            errorReason: 'BlockedByClient',
+          });
+          return;
+        }
+
+        if (reqUrl.startsWith('http://') || reqUrl.startsWith('https://')) {
+          await assertPublicUrl(reqUrl, { allowPrivate });
+        }
+
+        await cdp.send('Fetch.continueRequest', { requestId: event.requestId });
+      } catch {
+        try {
+          await cdp.send('Fetch.failRequest', {
+            requestId: event.requestId,
+            errorReason: 'BlockedByClient',
+          });
+        } catch {
+          // request may already be closed
+        }
+      }
+    });
+
+    // Secondary Playwright route guard (drops heavy media/fonts and double-checks methods)
     await page.route('**/*', async (route) => {
       const req = route.request();
       const method = req.method().toUpperCase();
-      const reqUrl = req.url();
-
-      // NEVER submit foreign forms!
       if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method)) {
         return route.abort('blockedbyclient');
       }
-
-      if (reqUrl.startsWith('http://') || reqUrl.startsWith('https://')) {
-        try {
-          await assertPublicUrl(reqUrl, { allowPrivate });
-        } catch {
-          return route.abort('blockedbyclient');
-        }
-      }
-
-      // Skip heavy media assets to keep crawl fast under 3 min
-      const resourceType = req.resourceType();
-      if (['media', 'font'].includes(resourceType)) {
+      if (['media', 'font'].includes(req.resourceType())) {
         return route.abort();
       }
-
       return route.continue();
     });
 
@@ -390,7 +565,6 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
 
       visitedSet.add(item.url);
 
-      // Rate limit: max 1 req/sec to the target site
       if (pages.length > 0 && requestDelayMs > 0) {
         await sleep(requestDelayMs);
       }
@@ -420,29 +594,49 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
       }
 
       try {
-        await assertPublicUrl(item.url, { allowPrivate });
-        const response = await page.goto(item.url, {
+        // Preflight redirect chain with safeFetch so SSRF redirects are rejected BEFORE Chromium even renders them
+        const preflight = await safeFetch(
+          item.url,
+          { method: 'GET', headers: { 'User-Agent': userAgent } },
+          { timeoutMs: 12000, maxRedirects: 5, allowPrivate }
+        );
+        const safeNavUrl = preflight.finalUrl;
+        await assertPublicUrl(safeNavUrl, { allowPrivate });
+
+        // Cancel preflight body stream to save bandwidth
+        try {
+          await preflight.response.body?.cancel();
+        } catch {
+          // ignore
+        }
+
+        const response = await page.goto(safeNavUrl, {
           waitUntil: 'domcontentloaded',
           timeout: 20000,
         });
 
-        // Verify final URL after redirects against SSRF!
         const finalUrl = page.url();
         await assertPublicUrl(finalUrl, { allowPrivate });
 
-        // Give JS forms a brief chance to hydrate
-        await page.waitForTimeout(800);
+        // If home redirected site.kz -> www.site.kz (or http -> https), adopt the new canonical origin!
+        if (item.kind === 'home' && isSameSiteUrl(finalUrl, normalizedUrl)) {
+          effectiveBaseUrl = new URL(finalUrl).origin;
+        }
+
+        const statusCode = response?.status() ?? preflight.response.status ?? 200;
+
+        await page.waitForTimeout(700);
 
         const data = await extractPageData(page, finalUrl);
         for (const tr of detectTrackers(data.html)) {
           if (!trackerMap.has(tr.name)) trackerMap.set(tr.name, tr);
         }
 
-        // Capture screenshot for home, contacts, policy/consent/offer, or pages with forms
         let screenshotBase64: string | null = null;
         let screenshotKey: string | null = null;
         if (
           takeScreenshots &&
+          statusCode < 400 &&
           (item.kind === 'home' ||
             data.forms.length > 0 ||
             ['privacy', 'consent', 'offer', 'contacts'].includes(item.kind)) &&
@@ -457,10 +651,10 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
           }
         }
 
-        const scannedPage: ScannedPage = {
+        pages.push({
           url: item.url,
           finalUrl,
-          statusCode: response?.status() || 200,
+          statusCode,
           kind: item.kind,
           title: data.title,
           text: data.text,
@@ -473,19 +667,18 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
           hasKazakhVersionLink: data.hasKazakhVersionLink,
           hasRussianVersionLink: data.hasRussianVersionLink,
           isPdf: false,
-        };
-        pages.push(scannedPage);
+        });
 
         const progressPct = Math.min(70, Math.round(10 + (pages.length / maxPages) * 60));
         await options.onProgress?.(progressPct, `Просмотрено страниц: ${pages.length}/${maxPages}`);
 
-        // Enqueue same-origin links by priority
+        // Enqueue same-site links (handles site.kz <-> www.site.kz cleanly!)
         for (const link of data.links) {
           try {
             const u = new URL(link.href);
             u.hash = '';
             const cleanUrl = u.toString();
-            if (u.origin !== origin) continue;
+            if (!isSameSiteUrl(cleanUrl, effectiveBaseUrl)) continue;
             if (/\.(jpg|jpeg|png|gif|svg|webp|ico|css|js|woff|woff2|zip|rar|mp4|mp3)$/i.test(u.pathname)) {
               continue;
             }
@@ -517,16 +710,10 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
     if (browser) await browser.close();
   }
 
-  // Locate primary policy, consent, and offer texts
-  const consentPage = pages.find((p) => p.kind === 'consent');
-  const policyPage = pages.find((p) => p.kind === 'privacy');
-  const offerPage = pages.find((p) => p.kind === 'offer');
-
-  const consentText = consentPage?.text || null;
-  const policyText = policyPage?.text || null;
-  const offerText = offerPage?.text || null;
-
-  const finishedAt = new Date().toISOString();
+  const readable = pages.filter((p) => p.statusCode > 0 && p.statusCode < 400);
+  const consentPage = readable.find((p) => p.kind === 'consent');
+  const policyPage = readable.find((p) => p.kind === 'privacy');
+  const offerPage = readable.find((p) => p.kind === 'offer');
 
   return {
     targetUrl: options.url,
@@ -534,7 +721,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
     siteType: options.siteType,
     isLicensed: options.isLicensed,
     startedAt,
-    finishedAt,
+    finishedAt: new Date().toISOString(),
     durationMs: Date.now() - startedAtMs,
     pages,
     visitedUrls: pages.map((p) => p.finalUrl || p.url),
@@ -545,13 +732,13 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
     trackersFound: Array.from(trackerMap.values()),
     robotsTxtFound: robotsRules.found,
     sitemapOrLinksCount: queuedSet.size,
-    consentText,
+    consentText: consentPage?.text || null,
     consentUrl: consentPage?.finalUrl || null,
-    policyText,
+    policyText: policyPage?.text || null,
     policyUrl: policyPage?.finalUrl || null,
-    offerText,
+    offerText: offerPage?.text || null,
     offerUrl: offerPage?.finalUrl || null,
-    formsCount: pages.reduce((acc, p) => acc + p.forms.length, 0),
+    formsCount: readable.reduce((acc, p) => acc + p.forms.length, 0),
     timedOut,
   };
 }

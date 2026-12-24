@@ -1,4 +1,7 @@
 import type { Metadata } from 'next';
+import { getOperatorInfo } from '@/lib/operator';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Контакты и защита прав потребителей',
@@ -6,27 +9,27 @@ export const metadata: Metadata = {
 };
 
 export default function ContactsPage() {
+  const op = getOperatorInfo();
   return (
     <div className="container legal-page">
       <h1>Контакты</h1>
       <p>
-        <strong>Полное наименование:</strong> ТОО «KZ Risk Scanner»
+        <strong>Полное наименование:</strong> {op.name}
       </p>
       <p>
-        <strong>БИН:</strong> 260140000000 (государственная регистрация юридического лица в РК)
+        <strong>БИН/ИИН:</strong> {op.bin}
       </p>
       <p>
-        <strong>Фактический адрес:</strong> Республика Казахстан, г. Алматы, ул. Абая, д. 10, офис
-        205
+        <strong>Фактический адрес:</strong> {op.address}
       </p>
       <p>
-        <strong>Телефон:</strong> +7 (727) 000-00-00
+        <strong>Телефон:</strong> {op.phone}
       </p>
       <p>
-        <strong>Электронная почта:</strong> contact@kzriskscanner.kz
+        <strong>Электронная почта:</strong> {op.email}
       </p>
       <p>
-        <strong>Режим работы:</strong> Пн–Пт, с 09:00 до 18:00 (время Астаны)
+        <strong>Режим работы:</strong> {op.hours}
       </p>
 
       <h2>Права потребителей и куда обратиться</h2>
@@ -57,8 +60,8 @@ export default function ContactsPage() {
       <div className="kz-block">
         <h2>Байланыс ақпараты</h2>
         <p>
-          <strong>Ұйым атауы:</strong> «KZ Risk Scanner» ЖШС (БСН 260140000000). Мекенжайы:
-          Алматы қ., Абай к-сі, 10-үй, 205-кеңсе. Жұмыс уақыты: дүйсенбі–жұма, 09:00–18:00.
+          <strong>Ұйым атауы:</strong> {op.name} ({op.bin}). Мекенжайы: {op.address}. Жұмыс
+          уақыты: {op.hours}.
         </p>
         <p>
           Тұтынушы құқықтары бұзылған жағдайда сатушыға, тұтынушылардың құқықтарын қорғау

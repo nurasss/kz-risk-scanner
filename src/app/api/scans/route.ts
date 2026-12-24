@@ -13,12 +13,37 @@ const CreateScanSchema = z.object({
   isLicensed: z.boolean().optional().default(false),
 });
 
+/**
+ * Безопасное извлечение IP-адреса клиента для лимита 3 проверки/сутки.
+ * По умолчанию НЕ доверяет клиентскому заголовку X-Forwarded-For, чтобы его нельзя было подделать.
+ * За reverse proxy (nginx/Caddy/Cloudflare) задайте TRUST_PROXY=true и при необходимости REAL_IP_HEADER или TRUSTED_PROXY_HOPS.
+ */
 function getClientIp(req: NextRequest): string {
-  const forwarded = req.headers.get('x-forwarded-for');
-  if (forwarded) return forwarded.split(',')[0].trim();
-  const realIp = req.headers.get('x-real-ip');
-  if (realIp) return realIp.trim();
-  return '127.0.0.1';
+  const trustProxy = process.env.TRUST_PROXY === 'true';
+  if (trustProxy) {
+    const customHeader = process.env.REAL_IP_HEADER?.toLowerCase();
+    if (customHeader) {
+      const val = req.headers.get(customHeader)?.trim();
+      if (val) return val.split(',')[0].trim();
+    }
+
+    const xRealIp = req.headers.get('x-real-ip')?.trim();
+    if (xRealIp) return xRealIp;
+
+    const forwarded = req.headers.get('x-forwarded-for');
+    if (forwarded) {
+      const parts = forwarded
+        .split(',')
+        .map((p) => p.trim())
+        .filter(Boolean);
+      const hops = Math.max(1, Number(process.env.TRUSTED_PROXY_HOPS || 1));
+      if (parts.length > 0) {
+        return parts[Math.max(0, parts.length - hops)];
+      }
+    }
+  }
+
+  return req.ip?.trim() || 'direct-unknown';
 }
 
 export async function POST(req: NextRequest) {
@@ -55,36 +80,8 @@ export async function POST(req: NextRequest) {
   const cacheKey = canonicalUrlForCache(normalizedUrl);
   const cacheTtlMinutes = Math.max(1, Number(process.env.SCAN_CACHE_TTL_MINUTES || 60));
 
-  // 2. 1-hour cache check: return existing report for the same site without re-scanning
   try {
-    const cached = await query<{ id: string; report_token: string; status: string }>(
-      `SELECT id, report_token, status
-       FROM scans
-       WHERE normalized_url = $1
-         AND site_type = $2
-         AND is_licensed = $3
-         AND status IN ('queued', 'running', 'completed')
-         AND created_at > NOW() - ($4::text || ' minutes')::interval
-       ORDER BY created_at DESC
-       LIMIT 1`,
-      [cacheKey, siteType, isLicensed, String(cacheTtlMinutes)]
-    );
-
-    if (cached.rows.length > 0) {
-      const row = cached.rows[0];
-      return NextResponse.json(
-        {
-          id: row.id,
-          reportToken: row.report_token,
-          reportUrl: `/report/${row.report_token}`,
-          status: row.status,
-          cached: true,
-        },
-        { status: 200 }
-      );
-    }
-
-    // 3. Rate limit: 3 scans per day per IP (without registration)
+    // 2. Rate limit: 3 scans per day per IP (checked BEFORE cache cloning too)
     const rateLimit = Math.max(1, Number(process.env.RATE_LIMIT_PER_IP_PER_DAY || 3));
     const ipHash = hashIp(getClientIp(req));
     const countRes = await query<{ cnt: string }>(
@@ -104,10 +101,76 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Create scan record & enqueue BullMQ job
-    const reportToken = generateReportToken();
     const rulesVersion = getRulesConfig().rulesVersion;
+    const reportToken = generateReportToken();
 
+    // 3. 1-hour cache check: NEVER leak the previous user's report_token or owner_answers!
+    // Clone only the automated scan results into a brand-new scan row with its own secret token.
+    const cachedCompleted = await query<{
+      id: string;
+      pages_visited: unknown;
+      trackers_found: unknown;
+    }>(
+      `SELECT id, pages_visited, trackers_found
+       FROM scans
+       WHERE normalized_url = $1
+         AND site_type = $2
+         AND is_licensed = $3
+         AND status = 'completed'
+         AND created_at > NOW() - ($4::text || ' minutes')::interval
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [cacheKey, siteType, isLicensed, String(cacheTtlMinutes)]
+    );
+
+    if (cachedCompleted.rows.length > 0) {
+      const source = cachedCompleted.rows[0];
+      const cloneRes = await query<{ id: string }>(
+        `INSERT INTO scans (
+           report_token, url, normalized_url, site_type, is_licensed,
+           rules_version, status, progress, requester_ip_hash,
+           pages_visited, trackers_found, completed_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,'completed',100,$7,$8,$9,NOW())
+         RETURNING id`,
+        [
+          reportToken,
+          normalizedUrl,
+          cacheKey,
+          siteType,
+          isLicensed,
+          rulesVersion,
+          ipHash,
+          JSON.stringify(source.pages_visited || []),
+          JSON.stringify(source.trackers_found || []),
+        ]
+      );
+      const newScanId = cloneRes.rows[0].id;
+
+      await query(
+        `INSERT INTO scan_results (
+           scan_id, check_id, status, summary, page_url, quote, screenshot_key,
+           steps, fine_info, checked_by, evidence_verified, pages_checked, ai_mode
+         )
+         SELECT $1, check_id, status, summary, page_url, quote, screenshot_key,
+                steps, fine_info, checked_by, evidence_verified, pages_checked, ai_mode
+         FROM scan_results
+         WHERE scan_id = $2`,
+        [newScanId, source.id]
+      );
+
+      return NextResponse.json(
+        {
+          id: newScanId,
+          reportToken,
+          reportUrl: `/report/${reportToken}`,
+          status: 'completed',
+          cached: true,
+        },
+        { status: 201 }
+      );
+    }
+
+    // 4. Create new queued scan record & enqueue BullMQ job
     const insertRes = await query<{ id: string }>(
       `INSERT INTO scans (
          report_token, url, normalized_url, site_type, is_licensed,

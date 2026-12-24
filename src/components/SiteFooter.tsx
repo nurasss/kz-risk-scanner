@@ -1,6 +1,8 @@
 import Link from 'next/link';
+import { getOperatorInfo } from '@/lib/operator';
 
 export function SiteFooter() {
+  const op = getOperatorInfo();
   return (
     <footer className="site-footer">
       <div className="container">
@@ -27,10 +29,10 @@ export function SiteFooter() {
           <div>
             <div className="footer-title">Контакты продавца</div>
             <div className="footer-links">
-              <span>ТОО «KZ Risk Scanner» (БИН 260140000000)</span>
-              <span>г. Алматы, ул. Абая, д. 10, офис 205</span>
-              <span>+7 (727) 000-00-00</span>
-              <span>Пн–Пт, 09:00–18:00 (время Астаны)</span>
+              <span>{op.name} ({op.bin})</span>
+              <span>{op.address}</span>
+              <span>{op.phone}</span>
+              <span>{op.hours}</span>
               <Link href="/contacts">Права потребителей и куда обратиться</Link>
             </div>
           </div>

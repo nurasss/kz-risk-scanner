@@ -1,5 +1,5 @@
 # Изолированный контейнер браузера (Playwright) без доступа к базе данных и секретам.
-FROM mcr.microsoft.com/playwright:v1.49.1-jammy
+FROM mcr.microsoft.com/playwright:v1.66.1-jammy
 
 WORKDIR /app
 

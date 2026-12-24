@@ -71,24 +71,30 @@ describe('Rules & Fines (TZ compliance)', () => {
     }
   });
 
-  it('calculates 2026 fines accurately from MRP 4 325 ₸', () => {
+  it('hides unconfirmed fines by default and calculates accurately when enabled', () => {
     process.env.MRP_KZT = '4325';
-    const f79_1 = calculateFineForRule(getCheckRuleById('pd-1'))!;
+    delete process.env.SHOW_UNCONFIRMED_FINES;
+    // Unconfirmed by lawyer -> must return null by default
+    assert.equal(calculateFineForRule(getCheckRuleById('pd-1')), null);
+    assert.equal(calculateFineForRule(getCheckRuleById('pp-1')), null);
+
+    // Verify exact MRP arithmetic when explicitly requested
+    const f79_1 = calculateFineForRule(getCheckRuleById('pd-1'), { includeUnconfirmed: true })!;
     assert.equal(f79_1.smallKzt, 259500);
     assert.equal(f79_1.mediumKzt, 432500);
     assert.equal(f79_1.largeKzt, 865000);
 
-    const f79_3 = calculateFineForRule(getCheckRuleById('pd-8'))!;
+    const f79_3 = calculateFineForRule(getCheckRuleById('pd-8'), { includeUnconfirmed: true })!;
     assert.equal(f79_3.smallKzt, 1297500);
     assert.equal(f79_3.mediumKzt, 1946250);
     assert.equal(f79_3.largeKzt, 2595000);
 
-    const f190_5 = calculateFineForRule(getCheckRuleById('pp-1'))!;
+    const f190_5 = calculateFineForRule(getCheckRuleById('pp-1'), { includeUnconfirmed: true })!;
     assert.equal(f190_5.smallKzt, 43250);
     assert.equal(f190_5.mediumKzt, 64875);
     assert.equal(f190_5.largeKzt, 108125);
 
-    const f455_2 = calculateFineForRule(getCheckRuleById('rk-2'))!;
+    const f455_2 = calculateFineForRule(getCheckRuleById('rk-2'), { includeUnconfirmed: true })!;
     assert.equal(f455_2.smallKzt, 432500);
     assert.equal(f455_2.mediumKzt, 865000);
     assert.equal(f455_2.largeKzt, 1730000);
@@ -96,7 +102,7 @@ describe('Rules & Fines (TZ compliance)', () => {
 });
 
 describe('SSRF protection', () => {
-  it('blocks private, loopback, link-local, and cloud metadata IPs', () => {
+  it('blocks private, loopback, link-local, cloud metadata, and IPv4-mapped IPv6 hex IPs', () => {
     const blocked = [
       '127.0.0.1',
       '127.255.255.1',
@@ -110,6 +116,10 @@ describe('SSRF protection', () => {
       'fc00::1',
       'fe80::1',
       '::ffff:127.0.0.1',
+      '::ffff:7f00:1',
+      '0:0:0:0:0:ffff:7f00:1',
+      '::ffff:169.254.169.254',
+      '::ffff:a9fe:a9fe',
     ];
     for (const ip of blocked) {
       assert.equal(isPrivateOrReservedIp(ip), true, `IP должен быть заблокирован: ${ip}`);
@@ -117,15 +127,17 @@ describe('SSRF protection', () => {
     assert.equal(isPrivateOrReservedIp('93.184.216.34'), false);
   });
 
-  it('rejects localhost and internal hostnames', async () => {
+  it('rejects localhost, internal hostnames, and bracketed IPv4-mapped IPv6 URLs', async () => {
     for (const u of [
       'http://localhost:3000',
       'http://127.0.0.1/admin',
+      'http://[::ffff:127.0.0.1]/secret',
+      'http://[::ffff:7f00:1]/secret',
       'http://169.254.169.254/latest/meta-data/',
       'http://metadata.google.internal',
       'http://postgres.internal',
     ]) {
-      await assert.rejects(() => assertPublicUrl(u, { allowPrivate: false }));
+      await assert.rejects(() => assertPublicUrl(u, { allowPrivate: false }), `Должен отклонить: ${u}`);
     }
   });
 });
@@ -170,8 +182,266 @@ describe('PII redaction & quote verification & language detection', () => {
   });
 });
 
+describe('Regression tests for review findings (items 3-8)', () => {
+  it('item 3: returns cannot_verify (zero false risks) when site is unreachable, 403, or blocked by robots.txt', async () => {
+    const blockedArtifact = makeBaseArtifact({
+      pages: [],
+      visitedUrls: [],
+      blockedByRobots: ['https://example.kz'],
+    });
+    const blockedResults = await runAllChecks(blockedArtifact);
+    assert.equal(blockedResults.filter((r) => r.status === 'risk').length, 0);
+    assert.equal(blockedResults.find((r) => r.checkId === 'pp-1')?.status, 'cannot_verify');
+    assert.equal(blockedResults.find((r) => r.checkId === 'pd-2')?.status, 'cannot_verify');
+
+    const forbiddenArtifact = makeBaseArtifact({
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 403,
+          kind: 'home',
+          title: '403 Forbidden',
+          text: 'Access denied',
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    const forbiddenResults = await runAllChecks(forbiddenArtifact);
+    assert.equal(forbiddenResults.filter((r) => r.status === 'risk').length, 0);
+    assert.equal(forbiddenResults.find((r) => r.checkId === 'pp-2')?.status, 'cannot_verify');
+  });
+
+  it('item 5: Cyrillic regexes work for PP-2, PD-3, and PD-7', async () => {
+    const artifact = makeBaseArtifact({
+      formsCount: 1,
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Test',
+          text: 'Уполномоченный орган в сфере защиты прав потребителей. Вы можете обратиться в суд.',
+          forms: [
+            {
+              pageUrl: 'https://example.kz/',
+              action: 'https://example.kz/submit',
+              method: 'POST',
+              fields: [
+                { tag: 'input', type: 'text', name: 'dob', placeholder: 'Укажите дату рождения', label: 'Дата рождения', required: false },
+                { tag: 'input', type: 'file', name: 'id_scan', placeholder: 'Удостоверение', label: 'Удостоверение', required: false },
+              ],
+              surroundingText: 'Заявка',
+              hasCheckbox: false,
+              checkboxCount: 0,
+              checkboxPrechecked: false,
+              checkboxLabels: [],
+              hasConsentCheckbox: false,
+              consentCheckboxPrechecked: false,
+              hasConsentLink: false,
+              consentLinkHref: null,
+              consentLinkText: null,
+              isForeignService: false,
+              foreignServiceName: null,
+              submitsOverHttp: false,
+              snippet: 'Заявка',
+            },
+          ],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+        {
+          url: 'https://example.kz/privacy',
+          finalUrl: 'https://example.kz/privacy',
+          statusCode: 200,
+          kind: 'privacy',
+          title: 'Политика',
+          text: 'Упомянут GDPR, но основной документ — Закон Республики Казахстан о персональных данных. Цели обработки, перечень данных, получатели, порядок отзыва согласия.',
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+
+    const results = await runAllChecks(artifact);
+    const byId = new Map(results.map((r) => [r.checkId, r]));
+    assert.equal(byId.get('pp-2')?.status, 'ok');
+    assert.equal(byId.get('pd-3')?.status, 'clarify');
+    assert.equal(byId.get('pd-7')?.status, 'ok');
+  });
+
+  it('item 6: Russian-only .kz site without KZ switcher gets risk on PP-3', async () => {
+    const artifact = makeBaseArtifact({
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Магазин',
+          text: 'Каталог товаров и доставка по Казахстану. Цена 10 000 тенге. Оплата и возврат.',
+          forms: [],
+          links: [{ href: 'https://example.kz/catalog', text: 'Каталог' }],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    const results = await runAllChecks(artifact);
+    assert.equal(results.find((r) => r.checkId === 'pp-3')?.status, 'risk');
+  });
+
+  it('item 7: ignores search forms for PD-2 and does not treat «Запомнить меня» as consent', async () => {
+    const searchOnly = makeBaseArtifact({
+      formsCount: 1,
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Магазин',
+          text: 'Каталог товаров, цена 10 000 тенге.',
+          forms: [
+            {
+              pageUrl: 'https://example.kz/',
+              action: 'https://example.kz/search',
+              method: 'GET',
+              fields: [{ tag: 'input', type: 'search', name: 'q', placeholder: 'Поиск по сайту', label: 'Поиск', required: false }],
+              surroundingText: 'Поиск по сайту',
+              hasCheckbox: false,
+              checkboxCount: 0,
+              checkboxPrechecked: false,
+              checkboxLabels: [],
+              hasConsentCheckbox: false,
+              consentCheckboxPrechecked: false,
+              hasConsentLink: false,
+              consentLinkHref: null,
+              consentLinkText: null,
+              isForeignService: false,
+              foreignServiceName: null,
+              submitsOverHttp: false,
+              snippet: 'Поиск по сайту',
+            },
+          ],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    const searchResults = await runAllChecks(searchOnly);
+    assert.equal(searchResults.find((r) => r.checkId === 'pd-1')?.status, 'not_applicable');
+    assert.equal(searchResults.find((r) => r.checkId === 'pd-2')?.status, 'not_applicable');
+
+    const rememberMe = makeBaseArtifact({
+      formsCount: 1,
+      pages: [
+        {
+          url: 'https://example.kz/login',
+          finalUrl: 'https://example.kz/login',
+          statusCode: 200,
+          kind: 'form',
+          title: 'Заявка',
+          text: 'Оставьте заявку и email.',
+          forms: [
+            {
+              pageUrl: 'https://example.kz/login',
+              action: 'https://example.kz/login',
+              method: 'POST',
+              fields: [{ tag: 'input', type: 'email', name: 'email', placeholder: 'Email', label: 'Email', required: true }],
+              surroundingText: 'Email Запомнить меня',
+              hasCheckbox: true,
+              checkboxCount: 1,
+              checkboxPrechecked: false,
+              checkboxLabels: ['Запомнить меня'],
+              hasConsentCheckbox: false,
+              consentCheckboxPrechecked: false,
+              hasConsentLink: false,
+              consentLinkHref: null,
+              consentLinkText: null,
+              isForeignService: false,
+              foreignServiceName: null,
+              submitsOverHttp: false,
+              snippet: 'Email Запомнить меня',
+            },
+          ],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    const rmResults = await runAllChecks(rememberMe);
+    assert.equal(rmResults.find((r) => r.checkId === 'pd-1')?.status, 'risk');
+  });
+
+  it('item 8: does not count «лицензированные специалисты» as a license number in RK-1', async () => {
+    const fakePhrase = makeBaseArtifact({
+      isLicensed: true,
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Клиника',
+          text: 'У нас работают только лицензированные специалисты с опытом 10 лет.',
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    assert.equal((await runAllChecks(fakePhrase)).find((r) => r.checkId === 'rk-1')?.status, 'risk');
+
+    const realLicense = makeBaseArtifact({
+      isLicensed: true,
+      pages: [
+        {
+          url: 'https://example.kz/',
+          finalUrl: 'https://example.kz/',
+          statusCode: 200,
+          kind: 'home',
+          title: 'Клиника',
+          text: 'Лицензия № 24001234 выдана Министерством здравоохранения Республики Казахстан.',
+          forms: [],
+          links: [],
+          hasCartOrCheckout: false,
+          hasKazakhVersionLink: false,
+          hasRussianVersionLink: false,
+          isPdf: false,
+        },
+      ],
+    });
+    assert.equal((await runAllChecks(realLicense)).find((r) => r.checkId === 'rk-1')?.status, 'ok');
+  });
+});
+
 describe('Checks engine (11 code + 4 AI)', () => {
-  it('detects risk when form lacks consent and runs over HTTP', async () => {
+  it('detects risk when form lacks consent and runs over HTTP and ignores prompt injection', async () => {
     const artifact = makeBaseArtifact({
       normalizedUrl: 'http://example.kz',
       formsCount: 1,
@@ -194,6 +464,8 @@ describe('Checks engine (11 code + 4 AI)', () => {
               checkboxCount: 0,
               checkboxPrechecked: false,
               checkboxLabels: [],
+              hasConsentCheckbox: false,
+              consentCheckboxPrechecked: false,
               hasConsentLink: false,
               consentLinkHref: null,
               consentLinkText: null,
@@ -218,9 +490,9 @@ describe('Checks engine (11 code + 4 AI)', () => {
 
     assert.equal(byId.get('pd-1')?.status, 'risk');
     assert.equal(byId.get('pd-8')?.status, 'risk');
-    assert.equal(byId.get('pd-6')?.status, 'clarify'); // NEVER risk
-    assert.equal(byId.get('rk-2')?.status, 'clarify'); // NEVER risk, prompt injection ignored!
-    assert.equal(byId.get('pp-5')?.status, 'risk'); // cart without offer
+    assert.equal(byId.get('pd-6')?.status, 'clarify');
+    assert.equal(byId.get('rk-2')?.status, 'clarify');
+    assert.equal(byId.get('pp-5')?.status, 'risk');
     assert.equal(selectTopThree(results).length, 3);
   });
 

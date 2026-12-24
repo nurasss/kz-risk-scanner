@@ -1,4 +1,7 @@
 import type { Metadata } from 'next';
+import { getOperatorInfo } from '@/lib/operator';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Политика обработки персональных данных',
@@ -6,6 +9,7 @@ export const metadata: Metadata = {
 };
 
 export default function PrivacyPage() {
+  const op = getOperatorInfo();
   return (
     <div className="container legal-page">
       <h1>Политика обработки персональных данных</h1>
@@ -16,8 +20,8 @@ export default function PrivacyPage() {
 
       <h2>1. Оператор персональных данных</h2>
       <p>
-        ТОО «KZ Risk Scanner», БИН 260140000000, фактический адрес: г. Алматы, ул. Абая, д. 10,
-        офис 205. Контакт для запросов: +7 (727) 000-00-00, privacy@kzriskscanner.kz.
+        {op.name}, {op.bin}, фактический адрес: {op.address}. Контакт для запросов: {op.phone},{' '}
+        {op.email}.
       </p>
 
       <h2>2. Цели обработки</h2>
@@ -54,9 +58,8 @@ export default function PrivacyPage() {
 
       <h2>6. Порядок отзыва согласия</h2>
       <p>
-        Для отзыва согласия, уточнения или удаления персональных данных направьте обращение на
-        privacy@kzriskscanner.kz или по телефону +7 (727) 000-00-00. Запрос рассматривается в
-        установленные законом сроки.
+        Для отзыва согласия, уточнения или удаления персональных данных направьте обращение на{' '}
+        {op.email} или по телефону {op.phone}. Запрос рассматривается в установленные законом сроки.
       </p>
     </div>
   );

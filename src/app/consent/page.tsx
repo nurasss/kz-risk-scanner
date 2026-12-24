@@ -1,4 +1,7 @@
 import type { Metadata } from 'next';
+import { getOperatorInfo } from '@/lib/operator';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Согласие на сбор и обработку персональных данных',
@@ -6,6 +9,7 @@ export const metadata: Metadata = {
 };
 
 export default function ConsentPage() {
+  const op = getOperatorInfo();
   return (
     <div className="container legal-page">
       <h1>Согласие на сбор и обработку персональных данных</h1>
@@ -16,7 +20,9 @@ export default function ConsentPage() {
       </p>
 
       <h2>Оператор (собственник) базы</h2>
-      <p>ТОО «KZ Risk Scanner», БИН 260140000000, г. Алматы, ул. Абая, д. 10, офис 205.</p>
+      <p>
+        {op.name}, {op.bin}, {op.address}.
+      </p>
 
       <h2>Перечень персональных данных</h2>
       <p>Фамилия, имя, отчество (при указании), номер телефона, аккаунт в мессенджере или email.</p>
@@ -30,7 +36,7 @@ export default function ConsentPage() {
       <h2>Срок действия и отзыв</h2>
       <p>
         Согласие действует в течение 1 года с момента отправки заявки и может быть отозвано в любой
-        момент путём обращения на адрес privacy@kzriskscanner.kz.
+        момент путём обращения на адрес {op.email}.
       </p>
 
       <h2>Передача третьим лицам, трансграничная передача и распространение</h2>

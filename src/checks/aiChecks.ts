@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { getUnreadableReason, isPersonalDataForm } from './codeChecks';
 import { extractSnippetAround, findKeywordsOnPages, verifyQuoteOnText } from '@/lib/evidence';
 import { redactPiiForAi } from '@/lib/redact';
 import { calculateFineForRule, getCheckRuleById } from '@/lib/rules';
@@ -65,8 +66,7 @@ async function callOpenAiCompatible(userPrompt: string): Promise<RawAiOutput | n
     const validated = AiResponseSchema.safeParse(parsedJson);
     if (!validated.success) return null;
 
-    // Strip forbidden word «нарушение» defensively
-    const safeExplanation = validated.data.explanation.replace(/нарушени\w*/gi, 'возможный риск');
+    const safeExplanation = validated.data.explanation.replace(/нарушени[а-яё]*/gi, 'возможный риск');
 
     return {
       status: validated.data.status,
@@ -81,6 +81,31 @@ async function callOpenAiCompatible(userPrompt: string): Promise<RawAiOutput | n
   }
 }
 
+function makeUnreadableAiResult(ruleId: string, reason: string, artifact: CrawlArtifact): CheckResult {
+  const rule = getCheckRuleById(ruleId);
+  return {
+    checkId: rule.id,
+    code: rule.code,
+    topic: rule.topic,
+    topicLabel: rule.topicLabel,
+    title: rule.title,
+    norm: rule.norm,
+    lawUrl: rule.lawUrl,
+    editionDate: rule.editionDate,
+    who: 'ai',
+    priority: rule.priority,
+    status: 'cannot_verify',
+    summary: reason,
+    pageUrl: artifact.normalizedUrl,
+    quote: null,
+    screenshotKey: null,
+    steps: [],
+    fineInfo: null,
+    evidenceVerified: true,
+    pagesChecked: artifact.visitedUrls,
+  };
+}
+
 function finalizeAiResult(
   ruleId: string,
   aiOut: RawAiOutput,
@@ -93,16 +118,14 @@ function finalizeAiResult(
   const rule = getCheckRuleById(ruleId);
   let status = aiOut.status;
   let quote = aiOut.quote;
-  let summary = aiOut.explanation;
+  const summary = aiOut.explanation;
   let evidenceVerified = true;
   let pagesChecked: string[] | undefined;
 
-  // Enforce rule ceiling: some checks (ПД-6, РК-2) NEVER return "risk"
   if (status === 'risk' && rule.statusConditions.risk === null) {
     status = 'clarify';
   }
 
-  // ТЗ стр. 7: Код ищет цитату на странице. Если её там нет, вывод удаляется, статус становится «Не удалось проверить».
   if (quote) {
     const matched = verifyQuoteOnText(quote, sourceText);
     if (!matched) {
@@ -130,12 +153,9 @@ function finalizeAiResult(
       };
     }
   } else if (status === 'risk' || status === 'clarify') {
-    // ТЗ стр. 7: Когда ИИ сообщает, что чего-то нет, цитаты не бывает.
-    // Код повторно ищет ключевые слова, а в отчёт попадает список просмотренных страниц.
     const kwCheck = findKeywordsOnPages(artifact.pages, missingKeywords);
     pagesChecked = artifact.visitedUrls;
     if (kwCheck.found) {
-      // Evidence contradicts "missing" claim lightly -> keep quote found by code if clarifying
       quote = kwCheck.quote;
       evidenceVerified = true;
     }
@@ -165,14 +185,12 @@ function finalizeAiResult(
   };
 }
 
-// ==========================================
-// Deterministic fallback analyzers (when AI_API_KEY is absent)
-// ==========================================
-
 function fallbackPd2(text: string): RawAiOutput {
-  const hasOwner = /(тоо|ип|ао|жшс|жк|товарищество|индивидуальный предприниматель|владелец|оператор)/i.test(text);
+  const hasOwner =
+    /(тоо|ип|ао|жшс|жк|товарищество|индивидуальный предприниматель|владелец|оператор)/i.test(text);
   const hasBinIin = /(бин|иин|бсн|жсн|\b\d{12}\b)/i.test(text);
-  const hasDataList = /(перечень|персональн\w+\s+данн|фамили|имя|телефон|email|адрес|данные включают)/i.test(text);
+  const hasDataList =
+    /(перечень|персональн[а-яё]+\s+данн|фамили|имя|телефон|email|адрес|данные включают)/i.test(text);
 
   if (!hasOwner || !hasBinIin || !hasDataList) {
     const missing = [
@@ -191,7 +209,7 @@ function fallbackPd2(text: string): RawAiOutput {
 
   const missingOptional = [
     !/(срок|действу|хранени|дней|лет|года|отзыв)/i.test(text) ? 'срока действия' : null,
-    !/(фио|фамили\w+,\s*им)/i.test(text) ? 'ФИО' : null,
+    !/(фио|фамили[а-яё]+,\s*им)/i.test(text) ? 'ФИО' : null,
     !/(третьим\s+лиц|получател|передач)/i.test(text) ? 'передачи третьим лицам' : null,
     !/(трансгранич|за\s+рубеж|иностранн)/i.test(text) ? 'передачи за рубеж' : null,
     !/(распространен|публикац|общедоступн)/i.test(text) ? 'публикации/распространения' : null,
@@ -219,7 +237,7 @@ function fallbackPd6(text: string): RawAiOutput {
     !/(цел[ьи]|для\s+обработк|в\s+целях)/i.test(text) ? 'целей обработки' : null,
     !/(перечень|категори|состав\s+данных|какие\s+данные)/i.test(text) ? 'перечня данных' : null,
     !/(получател|третьим\s+лиц|передач)/i.test(text) ? 'получателей данных' : null,
-    !/(отзыв|отозвать|прекращени\w+\s+обработк)/i.test(text) ? 'порядка отзыва согласия' : null,
+    !/(отзыв|отозвать|прекращени[а-яё]+\s+обработк)/i.test(text) ? 'порядка отзыва согласия' : null,
   ].filter(Boolean) as string[];
 
   if (missing.length > 0) {
@@ -241,7 +259,7 @@ function fallbackPd6(text: string): RawAiOutput {
 
 function fallbackPp5(offerText: string): RawAiOutput {
   const hasHowToConclude =
-    /(момент\w*\s+заключен|акцепт|договор\s+считается\s+заключен|подтверждени\w*\s+заказа|оплат\w+\s+является\s+согласием|оферт)/i.test(
+    /(момент[а-яё]*\s+заключен|акцепт|договор\s+считается\s+заключен|подтверждени[а-яё]*\s+заказа|оплат[а-яё]+\s+является\s+согласием|оферт)/i.test(
       offerText
     );
   if (!hasHowToConclude) {
@@ -261,7 +279,7 @@ function fallbackPp5(offerText: string): RawAiOutput {
 }
 
 const SUPERLATIVE_REGEX =
-  /(?<![а-яёәғқңөұүһіa-z0-9])(лучш(?:ий|ая|ее|ие)|№\s*1|номер\s+один|лидер\s+рынка|самый\s+крупный|крупнейший|единственный\s+в\s+(?:казахстане|рк|мире)|абсолютн\w+\s+лидер)(?![а-яёәғқңөұүһіa-z0-9])/i;
+  /(?<![а-яёәғқңөұүһіa-z0-9])(лучш(?:ий|ая|ее|ие)|№\s*1|номер\s+один|лидер\s+рынка|самый\s+крупный|крупнейший|единственный\s+в\s+(?:казахстане|рк|мире)|абсолютн[а-яё]+\s+лидер)(?![а-яёәғқңөұүһіa-z0-9])/i;
 
 function fallbackRk2(combinedText: string): RawAiOutput {
   const match = combinedText.match(SUPERLATIVE_REGEX);
@@ -299,14 +317,38 @@ function fallbackRk2(combinedText: string): RawAiOutput {
 }
 
 export async function runAiChecks(artifact: CrawlArtifact): Promise<CheckResult[]> {
+  const unreadableReason = getUnreadableReason(artifact);
+  if (unreadableReason) {
+    return ['pd-2', 'pd-6', 'pp-5', 'rk-2'].map((id) =>
+      makeUnreadableAiResult(id, unreadableReason, artifact)
+    );
+  }
+
+  const readablePages = artifact.pages.filter((p) => p.statusCode > 0 && p.statusCode < 400);
   const results: CheckResult[] = [];
+
+  // Count ONLY personal-data forms (search bars must NOT trigger ПД-2!)
+  const hasPdForms = readablePages.some((p) => p.forms.some(isPersonalDataForm));
 
   // ---- ПД-2: Состав согласия ----
   {
-    const consentPage = artifact.pages.find((p) => p.kind === 'consent');
-    if (artifact.formsCount === 0) {
+    const consentPage = readablePages.find((p) => p.kind === 'consent');
+    if (!hasPdForms) {
       results.push(
-        finalizeAiResult('pd-2', { status: 'not_applicable', quote: null, explanation: 'На сайте не найдено форм, требующих отдельного согласия.', mode: 'fallback' }, '', null, null, [], artifact)
+        finalizeAiResult(
+          'pd-2',
+          {
+            status: 'not_applicable',
+            quote: null,
+            explanation: 'На сайте не найдено форм сбора персональных данных, требующих отдельного согласия.',
+            mode: 'fallback',
+          },
+          '',
+          null,
+          null,
+          [],
+          artifact
+        )
       );
     } else if (!consentPage || !consentPage.text.trim()) {
       results.push(
@@ -343,7 +385,7 @@ ${redacted}
 
   // ---- ПД-6: Политика обработки данных (никогда не ставим «Риск») ----
   {
-    const policyPage = artifact.pages.find((p) => p.kind === 'privacy');
+    const policyPage = readablePages.find((p) => p.kind === 'privacy');
     if (!policyPage || !policyPage.text.trim()) {
       results.push(
         finalizeAiResult(
@@ -380,11 +422,24 @@ ${redacted}
   {
     if (artifact.siteType === 'card') {
       results.push(
-        finalizeAiResult('pp-5', { status: 'not_applicable', quote: null, explanation: 'Проверка относится только к сайтам, которые продают товары или услуги.', mode: 'fallback' }, '', null, null, [], artifact)
+        finalizeAiResult(
+          'pp-5',
+          {
+            status: 'not_applicable',
+            quote: null,
+            explanation: 'Проверка относится только к сайтам, которые продают товары или услуги.',
+            mode: 'fallback',
+          },
+          '',
+          null,
+          null,
+          [],
+          artifact
+        )
       );
     } else {
-      const offerPage = artifact.pages.find((p) => p.kind === 'offer');
-      const hasCart = artifact.pages.some((p) => p.hasCartOrCheckout);
+      const offerPage = readablePages.find((p) => p.kind === 'offer');
+      const hasCart = readablePages.some((p) => p.hasCartOrCheckout);
 
       if (!offerPage || !offerPage.text.trim()) {
         results.push(
@@ -400,7 +455,7 @@ ${redacted}
             },
             '',
             artifact.normalizedUrl,
-            artifact.pages[0]?.screenshotKey || null,
+            readablePages[0]?.screenshotKey || null,
             ['публичная оферта', 'условия договора', 'условия покупки'],
             artifact
           )
@@ -423,9 +478,9 @@ ${redacted}
 
   // ---- РК-2: «Лучший», «№ 1» (никогда не ставим «Риск») ----
   {
-    const homeAndProduct = artifact.pages.filter((p) => p.kind === 'home' || p.kind === 'product' || p.kind === 'other');
-    const targetPage = homeAndProduct.find((p) => SUPERLATIVE_REGEX.test(p.text)) || homeAndProduct[0] || artifact.pages[0];
-    const combinedText = (homeAndProduct.length ? homeAndProduct : artifact.pages).map((p) => p.text).join(' \n ');
+    const homeAndProduct = readablePages.filter((p) => p.kind === 'home' || p.kind === 'product' || p.kind === 'other');
+    const targetPage = homeAndProduct.find((p) => SUPERLATIVE_REGEX.test(p.text)) || homeAndProduct[0] || readablePages[0];
+    const combinedText = (homeAndProduct.length ? homeAndProduct : readablePages).map((p) => p.text).join(' \n ');
 
     if (!combinedText.trim()) {
       results.push(

@@ -87,15 +87,12 @@ function CheckCard({ item }: { item: CheckResult }) {
         </div>
       )}
 
-      {showDetails && item.fineInfo && (
+      {showDetails && item.fineInfo && item.fineInfo.confirmedByLawyer && (
         <div className="fine-box">
           <strong>Возможный штраф ({item.fineInfo.article})</strong> — при МРП{' '}
           {formatKzt(item.fineInfo.mrpUsed)} ({item.fineInfo.mrpYear} г.): малый бизнес{' '}
           {formatKzt(item.fineInfo.smallKzt)}, средний {formatKzt(item.fineInfo.mediumKzt)},
           крупный {formatKzt(item.fineInfo.largeKzt)}.
-          {!item.fineInfo.confirmedByLawyer && (
-            <span style={{ color: 'var(--ink-muted)' }}> (ориентир до подтверждения юристом)</span>
-          )}
         </div>
       )}
     </article>

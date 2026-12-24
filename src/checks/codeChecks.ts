@@ -39,25 +39,103 @@ function makeResult(
   };
 }
 
-function isPersonalDataForm(form: ScannedForm): boolean {
+/**
+ * Определяет, удалось ли реально загрузить и прочитать хотя бы одну страницу сайта.
+ * Если сайт не открылся, вернул 403/5xx или закрыт в robots.txt — нельзя ставить «Риск».
+ */
+export function getUnreadableReason(artifact: CrawlArtifact): string | null {
+  if (artifact.pages.length === 0) {
+    if (artifact.blockedByRobots.length > 0) {
+      return 'Доступ к сайту запрещён файлом robots.txt.';
+    }
+    if (artifact.failedUrls.length > 0) {
+      return `Не удалось открыть сайт: ${artifact.failedUrls[0].reason}.`;
+    }
+    return 'Не удалось загрузить ни одной страницы сайта.';
+  }
+
+  const okPages = artifact.pages.filter((p) => p.statusCode > 0 && p.statusCode < 400);
+  if (okPages.length === 0) {
+    const codes = Array.from(new Set(artifact.pages.map((p) => p.statusCode))).join(', ');
+    return `Сайт вернул ошибку доступа (HTTP ${codes}). Проверить содержимое невозможно.`;
+  }
+
+  const hasAnyContent = okPages.some(
+    (p) => (p.text && p.text.trim().length >= 30) || p.forms.length > 0
+  );
+  if (!hasAnyContent) {
+    return 'Страницы загрузились пустыми или заблокированы защитой от ботов.';
+  }
+
+  return null;
+}
+
+function getReadablePages(artifact: CrawlArtifact): ScannedPage[] {
+  return artifact.pages.filter((p) => p.statusCode > 0 && p.statusCode < 400);
+}
+
+export function isSearchOnlyForm(form: ScannedForm): boolean {
+  if (form.isForeignService) return false;
+  if (form.fields.length === 0) return false;
+  const sig = `${form.action} ${form.surroundingText}`.toLowerCase();
+  const nonSubmitFields = form.fields.filter(
+    (f) => !['submit', 'button', 'hidden', 'image', 'reset'].includes(f.type)
+  );
+  if (nonSubmitFields.length === 0) return false;
+
+  const allSearchFields = nonSubmitFields.every((f) => {
+    const fSig = `${f.type} ${f.name} ${f.placeholder} ${f.label}`.toLowerCase();
+    return (
+      f.type === 'search' ||
+      /(search|поиск|іздеу|найти|^q$|\bquery\b)/i.test(fSig)
+    );
+  });
+  if (allSearchFields) return true;
+
+  if (nonSubmitFields.length === 1 && /(search|поиск|іздеу)/i.test(sig)) {
+    return true;
+  }
+  return false;
+}
+
+export function isPersonalDataForm(form: ScannedForm): boolean {
+  if (isSearchOnlyForm(form)) return false;
   return form.fields.some((f) => {
+    if (['search', 'hidden', 'submit', 'button', 'checkbox', 'radio', 'reset', 'image'].includes(f.type)) {
+      return false;
+    }
     const sig = `${f.type} ${f.name} ${f.placeholder} ${f.label}`.toLowerCase();
     return (
       f.type === 'email' ||
       f.type === 'tel' ||
-      /phone|tel|телефон|email|mail|почта|e-mail|name|имя|фио|аты|жөні|surname|фамил|контакт|иин|iin|bin|бин|birth|рожден/.test(sig)
+      /(phone|tel|телефон|email|e-?mail|почта|name|имя|фио|аты|жөні|surname|фамил|контакт|иин|iin|жсн|birth|рожден)/i.test(
+        sig
+      )
     );
   });
 }
 
 function getAllForms(artifact: CrawlArtifact): Array<{ form: ScannedForm; page: ScannedPage }> {
   const out: Array<{ form: ScannedForm; page: ScannedPage }> = [];
-  for (const page of artifact.pages) {
+  for (const page of getReadablePages(artifact)) {
     for (const form of page.forms) {
       out.push({ form, page });
     }
   }
   return out;
+}
+
+const CONSENT_WORDS_REGEX =
+  /(соглас|персональн|политик|конфиденциал|келісім|құпия|privacy|consent|обработк[а-яё]*\s+данн)/i;
+
+const NON_CONSENT_CHECKBOX_REGEX =
+  /^(запомнить\s+меня|запомнить|remember\s+me|remember|не\s+выходить|keep\s+me\s+signed\s+in|подписаться\s+на\s+новост|подписаться\s+на\s+рассылк)$/i;
+
+function isConsentCheckboxLabel(label: string): boolean {
+  const clean = label.replace(/\s+/g, ' ').trim();
+  if (!clean) return false;
+  if (NON_CONSENT_CHECKBOX_REGEX.test(clean)) return false;
+  return CONSENT_WORDS_REGEX.test(clean);
 }
 
 function checkPd1(artifact: CrawlArtifact): CheckResult {
@@ -70,15 +148,27 @@ function checkPd1(artifact: CrawlArtifact): CheckResult {
 
   for (const { form, page } of pdForms) {
     const text = form.surroundingText;
-    const hasConsentWords =
-      /соглас|персональн|политик|конфиденциал|келісім|құпия/i.test(
-        `${text} ${form.checkboxLabels.join(' ')} ${form.consentLinkText || ''}`
-      );
-    const hasByClickPhrase =
-      /нажимая\s+кнопку|отправляя\s+форму|нажимая\s+«|нажимая\s+"|түймені\s+басу/i.test(text);
+    // Check ONLY consent-related checkboxes (ignore "Remember me", newsletter, etc.)
+    const consentLabels = form.checkboxLabels.filter(isConsentCheckboxLabel);
+    const hasConsentCheckbox =
+      typeof form.hasConsentCheckbox === 'boolean'
+        ? form.hasConsentCheckbox
+        : consentLabels.length > 0;
+    const consentCheckboxPrechecked =
+      typeof form.consentCheckboxPrechecked === 'boolean'
+        ? form.consentCheckboxPrechecked
+        : form.checkboxPrechecked && consentLabels.length > 0;
 
-    // Risk: no checkbox AND no consent words/link near form
-    if (!form.hasCheckbox && !hasConsentWords && !form.hasConsentLink) {
+    const hasConsentWords = CONSENT_WORDS_REGEX.test(
+      `${text} ${consentLabels.join(' ')} ${form.consentLinkText || ''}`
+    );
+    const hasByClickPhrase =
+      /(нажимая\s+кнопку|отправляя\s+форму|нажимая\s+«|нажимая\s+"|түймені\s+басу|отправляя\s+заявку|продолжая,\s*вы\s+соглаша)/i.test(
+        text
+      );
+
+    // Risk: no consent checkbox AND no consent words/link near (or right below) form
+    if (!hasConsentCheckbox && !hasConsentWords && !form.hasConsentLink) {
       return makeResult('pd-1', 'risk', {
         summary: 'Форма на сайте запрашивает имя, телефон или email, но рядом нет согласия на обработку данных.',
         pageUrl: form.pageUrl,
@@ -87,15 +177,15 @@ function checkPd1(artifact: CrawlArtifact): CheckResult {
       });
     }
 
-    // Clarify: pre-checked checkbox OR consent "by clicking button" without separate checkbox
-    if (form.checkboxPrechecked) {
+    // Clarify: pre-checked consent checkbox OR consent "by clicking button" without separate checkbox
+    if (consentCheckboxPrechecked) {
       clarifyMatch = {
         form,
         page,
         reason: 'У формы галочка согласия на обработку данных стоит заранее.',
-        quote: form.checkboxLabels.join(' | ') || form.snippet,
+        quote: consentLabels.join(' | ') || form.snippet,
       };
-    } else if (!form.hasCheckbox && (hasByClickPhrase || hasConsentWords)) {
+    } else if (!hasConsentCheckbox && (hasByClickPhrase || hasConsentWords)) {
       clarifyMatch = {
         form,
         page,
@@ -114,23 +204,25 @@ function checkPd1(artifact: CrawlArtifact): CheckResult {
     });
   }
 
+  const firstConsentLabel = pdForms[0].form.checkboxLabels.find(isConsentCheckboxLabel);
   return makeResult('pd-1', 'ok', {
     pageUrl: pdForms[0].form.pageUrl,
-    quote: pdForms[0].form.checkboxLabels[0] || pdForms[0].form.snippet,
+    quote: firstConsentLabel || pdForms[0].form.snippet,
   });
 }
 
 function checkPd3(artifact: CrawlArtifact): CheckResult {
-  const forms = getAllForms(artifact);
+  const forms = getAllForms(artifact).filter(({ form }) => !isSearchOnlyForm(form));
   if (forms.length === 0) return makeResult('pd-3', 'not_applicable');
 
+  // Cyrillic-safe regex: catches "Дата рождения", "Дату рождения", "Удостоверение", "Удостоверения", "ИИН", "Скан паспорта"
   const excessiveRegex =
-    /(?<![а-яёәғқңөұүһіa-z0-9])(иин|iin|жсн|удостоверен\w*|паспорт\w*|скан\w*|дата\s*рожден\w*|birth|dob|туған\s*күні)(?![а-яёәғқңөұүһіa-z0-9])/i;
+    /(?<![а-яёәғқңөұүһіa-z0-9])(иин|iin|жсн|удостоверен[а-яё]*|паспорт[а-яё]*|скан[а-яё]*|дат[ауые]\s*рожден[а-яё]*|birth|dob|туған\s*күні)(?![а-яёәғқңөұүһіa-z0-9])/i;
 
   for (const { form, page } of forms) {
     for (const field of form.fields) {
       const sig = `${field.name} ${field.placeholder} ${field.label}`.trim();
-      if (excessiveRegex.test(sig) || (field.type === 'file' && /удост|паспорт|id|doc|скан/i.test(sig))) {
+      if (excessiveRegex.test(sig) || (field.type === 'file' && /(удост|паспорт|id|doc|скан)/i.test(sig))) {
         return makeResult('pd-3', 'clarify', {
           summary: `Форма запрашивает потенциально избыточные данные (${field.label || field.placeholder || field.name}).`,
           pageUrl: form.pageUrl,
@@ -145,7 +237,7 @@ function checkPd3(artifact: CrawlArtifact): CheckResult {
 }
 
 function checkPd4(artifact: CrawlArtifact): CheckResult {
-  const forms = getAllForms(artifact);
+  const forms = getAllForms(artifact).filter(({ form }) => !isSearchOnlyForm(form));
   if (forms.length === 0) return makeResult('pd-4', 'not_applicable');
 
   const foreignForms = forms.filter(({ form }) => form.isForeignService);
@@ -158,7 +250,7 @@ function checkPd4(artifact: CrawlArtifact): CheckResult {
   ].join(' ');
 
   const mentionsCrossBorder =
-    /трансгранич|за\s+рубеж|иностранн\w+\s+государств|передач\w+\s+за\s+пределы|шетелге/i.test(
+    /(трансгранич|за\s+рубеж|иностранн[а-яё]*\s+государств|передач[а-яё]*\s+за\s+пределы|шетелге)/i.test(
       allConsentTexts
     );
 
@@ -203,19 +295,23 @@ function checkPd5(artifact: CrawlArtifact): CheckResult {
 }
 
 function checkPd7(artifact: CrawlArtifact): CheckResult {
-  const policyPage = artifact.pages.find((p) => p.kind === 'privacy' || p.kind === 'consent');
+  const policyPage = getReadablePages(artifact).find((p) => p.kind === 'privacy' || p.kind === 'consent');
   if (!policyPage) {
     return makeResult('pd-7', 'not_applicable');
   }
 
   const text = policyPage.text;
-  const hasForeignLaw = /152-?фз|федеральн\w+\s+закон\w*\s+рф|росси\w+\s+федерац|gdpr|регламент\w*\s+ес/i.test(text);
-  const hasKzLaw = /94-?v|республик\w+\s+казахстан|закон\w*\s+рк/i.test(text);
+  const hasForeignLaw =
+    /(152-?фз|федеральн[а-яё]*\s+закон[а-яё]*\s+(рф|росси)|росси[а-яё]*\s+федерац|gdpr|регламент[а-яё]*\s+ес)/i.test(
+      text
+    );
+  const hasKzLaw =
+    /(94-?v|республик[а-яё]*\s+казахстан|закон[а-яё]*\s+рк)/i.test(text);
 
   if (hasForeignLaw && !hasKzLaw) {
     const quote = extractSnippetAround(
       text,
-      /152-?фз|федеральн\w+\s+закон\w*\s+рф|gdpr/i,
+      /(152-?фз|федеральн[а-яё]*\s+закон[а-яё]*\s+(рф|росси)|gdpr)/i,
       70
     );
     return makeResult('pd-7', 'clarify', {
@@ -228,8 +324,7 @@ function checkPd7(artifact: CrawlArtifact): CheckResult {
 
   const templatePlaceholderRegex =
     /\[(название|наименование|компания|адрес|email|телефон|бин|иин|сайт|город)\]|_{4,}|ооо\s*«\s*\.{2,}|example\.com|yourcompany/i;
-  const placeholderMatch = text.match(templatePlaceholderRegex);
-  if (placeholderMatch) {
+  if (templatePlaceholderRegex.test(text)) {
     const quote = extractSnippetAround(text, templatePlaceholderRegex, 70);
     return makeResult('pd-7', 'clarify', {
       summary: 'В тексте политики обнаружены незаполненные поля шаблона.',
@@ -243,7 +338,7 @@ function checkPd7(artifact: CrawlArtifact): CheckResult {
 }
 
 function checkPd8(artifact: CrawlArtifact): CheckResult {
-  const allForms = getAllForms(artifact);
+  const allForms = getAllForms(artifact).filter(({ form }) => !isSearchOnlyForm(form));
   const httpForm = allForms.find(({ form }) => form.submitsOverHttp);
 
   if (httpForm) {
@@ -255,8 +350,9 @@ function checkPd8(artifact: CrawlArtifact): CheckResult {
     });
   }
 
+  const readable = getReadablePages(artifact);
   if (artifact.normalizedUrl.startsWith('http://')) {
-    const home = artifact.pages[0];
+    const home = readable[0];
     if (home && home.finalUrl.startsWith('http://')) {
       return makeResult('pd-8', 'risk', {
         summary: 'Сайт открывается по незащищённому протоколу HTTP без перенаправления на HTTPS.',
@@ -295,8 +391,9 @@ function checkPd8(artifact: CrawlArtifact): CheckResult {
 function checkPp1(artifact: CrawlArtifact): CheckResult {
   if (artifact.siteType === 'card') return makeResult('pp-1', 'not_applicable');
 
-  const combined = artifact.pages.map((p) => p.text).join(' \n ');
-  const contactsPage = artifact.pages.find((p) => p.kind === 'contacts') || artifact.pages[0];
+  const readable = getReadablePages(artifact);
+  const combined = readable.map((p) => p.text).join(' \n ');
+  const contactsPage = readable.find((p) => p.kind === 'contacts') || readable[0];
 
   const hasPhone = /(?:\+7|8)[\s\-()]*\d{3}[\s\-()]*\d{3}[\s\-]*\d{2}[\s\-]*\d{2}/.test(combined);
   const hasAddress =
@@ -317,9 +414,18 @@ function checkPp1(artifact: CrawlArtifact): CheckResult {
     });
   }
 
-  const hasEntityName = /(?<![а-яёәғқңөұүһі])(тоо|ип|ао|жшс|жк|товарищество с ограниченной ответственностью|индивидуальный предприниматель)(?![а-яёәғқңөұүһі])/i.test(combined);
-  const hasSchedule = /(режим работы|график работы|пн[-–—]пт|пн[-–—]вс|ежедневно|с\s*\d{1,2}[:.]\d{2}\s*до\s*\d{1,2}[:.]\d{2}|жұмыс уақыты)/i.test(combined);
-  const hasBinIin = /(?<![а-яёәғқңөұүһі])(бин|иин|жсн|бсн|свидетельств\w*|регистраци\w*)(?![а-яёәғқңөұүһі])/i.test(combined);
+  const hasEntityName =
+    /(?<![а-яёәғқңөұүһі])(тоо|ип|ао|жшс|жк|товарищество с ограниченной ответственностью|индивидуальный предприниматель)(?![а-яёәғқңөұүһі])/i.test(
+      combined
+    );
+  const hasSchedule =
+    /(режим работы|график работы|пн[-–—]пт|пн[-–—]вс|ежедневно|с\s*\d{1,2}[:.]\d{2}\s*до\s*\d{1,2}[:.]\d{2}|жұмыс уақыты)/i.test(
+      combined
+    );
+  const hasBinIin =
+    /(?<![а-яёәғқңөұүһі])(бин|иин|жсн|бсн|свидетельств[а-яё]*|регистраци[а-яё]*)(?![а-яёәғқңөұүһі])/i.test(
+      combined
+    );
 
   if (!hasEntityName || !hasSchedule || !hasBinIin) {
     const missing = [
@@ -343,11 +449,13 @@ function checkPp1(artifact: CrawlArtifact): CheckResult {
 function checkPp2(artifact: CrawlArtifact): CheckResult {
   if (artifact.siteType === 'card') return makeResult('pp-2', 'not_applicable');
 
-  const combined = artifact.pages.map((p) => `${p.text} ${p.links.map((l) => l.href).join(' ')}`).join(' \n ');
-  const contactsPage = artifact.pages.find((p) => p.kind === 'contacts') || artifact.pages[0];
+  const readable = getReadablePages(artifact);
+  const combined = readable.map((p) => `${p.text} ${p.links.map((l) => l.href).join(' ')}`).join(' \n ');
+  const contactsPage = readable.find((p) => p.kind === 'contacts') || readable[0];
 
+  // Cyrillic-safe regex: catches "в сфере защиты прав потребителей", "по защите прав потребителей", etc.
   const authorityRegex =
-    /(комитет по защите прав потребителей|защит\w+\s+прав\s+потребителей|eotinish|gov\.kz\/memleket\/entities\/mti|qaztutynushy|тұтынушылардың\s+құқықтарын\s+қорғау)/i;
+    /(комитет\s+по\s+защите\s+прав\s+потребителей|защит[а-яё]*\s+прав\s+потребителей|eotinish|gov\.kz\/memleket\/entities\/mti|qaztutynushy|тұтынушылардың\s+құқықтарын\s+қорғау)/i;
   const match = combined.match(authorityRegex);
 
   if (!match) {
@@ -360,12 +468,10 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
   }
 
   const hasRightToCourt = /(в\s+суд|обратиться\s+в\s+уполномоченн|досудебн|сотқа\s+жүгіну)/i.test(combined);
+  const fullText = readable.map((p) => p.text).join(' ');
+  const quote = extractSnippetAround(fullText, authorityRegex, 80);
+
   if (!hasRightToCourt) {
-    const quote = extractSnippetAround(
-      artifact.pages.map((p) => p.text).join(' '),
-      authorityRegex,
-      80
-    );
     return makeResult('pp-2', 'clarify', {
       summary: 'Ссылка или упоминание уполномоченного органа есть, но не сказано о праве обратиться туда или в суд.',
       pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
@@ -374,11 +480,6 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
     });
   }
 
-  const quote = extractSnippetAround(
-    artifact.pages.map((p) => p.text).join(' '),
-    authorityRegex,
-    80
-  );
   return makeResult('pp-2', 'ok', {
     pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
     quote,
@@ -388,17 +489,17 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
 function checkPp3(artifact: CrawlArtifact): CheckResult {
   if (artifact.siteType === 'card') return makeResult('pp-3', 'not_applicable');
 
-  const productOrHome = artifact.pages.filter((p) => p.kind === 'product' || p.kind === 'home');
-  const targetPages = productOrHome.length > 0 ? productOrHome : artifact.pages;
+  const readable = getReadablePages(artifact);
+  const productOrHome = readable.filter((p) => p.kind === 'product' || p.kind === 'home');
+  const targetPages = productOrHome.length > 0 ? productOrHome : readable;
   const combinedText = targetPages.map((p) => p.text).join(' ');
   const lang = detectTextLanguages(combinedText);
 
-  const hasBothLinks = artifact.pages.some(
-    (p) => p.hasKazakhVersionLink || p.hasRussianVersionLink
-  );
+  const hasKzSwitcher = readable.some((p) => p.hasKazakhVersionLink);
+  const hasRuSwitcher = readable.some((p) => p.hasRussianVersionLink);
+  const hasRealBothSwitchers = hasKzSwitcher && hasRuSwitcher;
 
   if (lang.hasKazakh && lang.hasRussian) {
-    // Check balance: if Kazakh content is tiny compared to Russian (or vice versa), mark clarify
     if (lang.kzLettersCount < 25 && artifact.siteType === 'shop') {
       return makeResult('pp-3', 'clarify', {
         summary: 'Найдены фрагменты на казахском и русском языках, но вторая версия выглядит неполной.',
@@ -412,7 +513,7 @@ function checkPp3(artifact: CrawlArtifact): CheckResult {
     });
   }
 
-  if ((lang.hasRussian || lang.hasKazakh) && hasBothLinks) {
+  if (hasRealBothSwitchers || (lang.dominant === 'ru' && hasKzSwitcher) || (lang.dominant === 'kk' && hasRuSwitcher)) {
     return makeResult('pp-3', 'clarify', {
       summary: 'Переключатель языка найден, но на просмотренных карточках вторая языковая версия переведена не полностью.',
       pageUrl: targetPages[0]?.finalUrl || artifact.normalizedUrl,
@@ -431,14 +532,15 @@ function checkPp3(artifact: CrawlArtifact): CheckResult {
 function checkPp4(artifact: CrawlArtifact): CheckResult {
   if (artifact.siteType === 'card') return makeResult('pp-4', 'not_applicable');
 
-  const combined = artifact.pages.map((p) => p.text).join(' ');
+  const readable = getReadablePages(artifact);
+  const combined = readable.map((p) => p.text).join(' ');
   const kztRegex = /\d[\d\s.,]{0,12}\s*(₸|тг\.?|тенге|теңге|kzt)/i;
   const foreignPriceRegex = /(\$\s*\d[\d\s.,]*|\d[\d\s.,]*\s*(usd|eur|€|₽|rub|руб\.?))/i;
   const onRequestRegex = /цена\s+по\s+запросу|стоимость\s+по\s+запросу|бағасы\s+сұраныс\s+бойынша/i;
 
   const hasKzt = kztRegex.test(combined);
-  const foreignPage = artifact.pages.find((p) => foreignPriceRegex.test(p.text));
-  const onRequestPage = artifact.pages.find((p) => onRequestRegex.test(p.text));
+  const foreignPage = readable.find((p) => foreignPriceRegex.test(p.text));
+  const onRequestPage = readable.find((p) => onRequestRegex.test(p.text));
 
   if (foreignPage && !hasKzt) {
     const quote = extractSnippetAround(foreignPage.text, foreignPriceRegex, 60);
@@ -467,7 +569,7 @@ function checkPp4(artifact: CrawlArtifact): CheckResult {
     });
   }
 
-  const kztPage = artifact.pages.find((p) => kztRegex.test(p.text));
+  const kztPage = readable.find((p) => kztRegex.test(p.text));
   return makeResult('pp-4', 'ok', {
     pageUrl: kztPage?.finalUrl || artifact.normalizedUrl,
     quote: kztPage ? extractSnippetAround(kztPage.text, kztRegex, 40) : null,
@@ -479,9 +581,14 @@ function checkRk1(artifact: CrawlArtifact): CheckResult {
     return makeResult('rk-1', 'not_applicable');
   }
 
-  const combined = artifact.pages.map((p) => p.text).join(' ');
-  const licenseRegex = /(лицензи\w*[^.\n]{0,40}№?\s*[a-zA-Zа-яА-Я0-9/-]{4,}|№\s*[a-zA-Z0-9/-]{5,}[^.\n]{0,40}лицензи)/i;
-  const licensePage = artifact.pages.find((p) => licenseRegex.test(p.text));
+  const readable = getReadablePages(artifact);
+  const combined = readable.map((p) => p.text).join(' ');
+
+  // Require an actual license number containing digits (prevents matching phrases like «лицензированные специалисты»).
+  const licenseRegex =
+    /(?:гос\.?\s*)?лицензи(?:я|и|ей|ю|ей)?\s*(?:№|номер|no\.?|#)?\s*[:\-–—]?\s*(?=[a-z0-9/-]*\d)[a-z0-9][a-z0-9/-]{3,}|№\s*(?=[a-z0-9/-]*\d)[a-z0-9][a-z0-9/-]{3,}\s*(?:от\s+[\d.]+\s*)?(?:лицензи(?:я|и))/i;
+
+  const licensePage = readable.find((p) => licenseRegex.test(p.text));
 
   if (!licensePage) {
     return makeResult('rk-1', 'risk', {
@@ -492,7 +599,10 @@ function checkRk1(artifact: CrawlArtifact): CheckResult {
   }
 
   const quote = extractSnippetAround(licensePage.text, licenseRegex, 80);
-  const hasIssuer = /(выдана?|орган|министерств|комитет|акимат|управлени|агентств|национальный банк)/i.test(combined);
+  const hasIssuer =
+    /(выдан[ао]?|орган|министерств[а-яё]*|комитет[а-яё]*|акимат[а-яё]*|управлени[а-яё]*|агентств[а-яё]*|национальн[а-яё]*\s+банк)/i.test(
+      combined
+    );
   if (!hasIssuer) {
     return makeResult('rk-1', 'clarify', {
       summary: 'Номер лицензии найден, но не указан государственный орган, выдавший её.',
@@ -509,6 +619,20 @@ function checkRk1(artifact: CrawlArtifact): CheckResult {
 }
 
 export function runCodeChecks(artifact: CrawlArtifact): CheckResult[] {
+  const unreadableReason = getUnreadableReason(artifact);
+  if (unreadableReason) {
+    const ids = ['pd-1', 'pd-3', 'pd-4', 'pd-5', 'pd-7', 'pd-8', 'pp-1', 'pp-2', 'pp-3', 'pp-4', 'rk-1'];
+    return ids.map((id) =>
+      id === 'pd-5'
+        ? checkPd5(artifact)
+        : makeResult(id, 'cannot_verify', {
+            summary: unreadableReason,
+            pageUrl: artifact.normalizedUrl,
+            pagesChecked: artifact.visitedUrls,
+          })
+    );
+  }
+
   return [
     checkPd1(artifact),
     checkPd3(artifact),
