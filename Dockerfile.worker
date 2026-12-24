@@ -1,0 +1,18 @@
+# Изолированный контейнер браузера (Playwright) без доступа к базе данных и секретам.
+FROM mcr.microsoft.com/playwright:v1.49.1-jammy
+
+WORKDIR /app
+
+COPY package.json package-lock.json* ./
+RUN npm ci --no-audit --no-fund
+
+COPY tsconfig.json ./
+COPY src/lib/types.ts src/lib/ssrf.ts src/lib/robots.ts src/lib/tls.ts src/lib/crawler.ts src/lib/queue.ts ./src/lib/
+COPY worker ./worker
+
+ENV NODE_ENV=production
+
+# Non-root user from Playwright base image
+USER pwuser
+
+CMD ["npx", "tsx", "worker/index.ts"]

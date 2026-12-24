@@ -1,0 +1,157 @@
+# Продакшн-развёртывание на VPS в Казахстане (от 4 ГБ RAM)
+# Сеть разделена: контейнер браузера (scanner) не имеет доступа к PostgreSQL, MinIO и секретам.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: kz_scanner
+      POSTGRES_USER: scanner
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-scanner_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    networks:
+      - db_net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U scanner -d kz_scanner"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - queue_net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin_secret}
+    volumes:
+      - minio_data:/data
+    networks:
+      - storage_net
+
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      - minio
+    networks:
+      - storage_net
+    entrypoint: >
+      /bin/sh -c "
+      sleep 4;
+      mc alias set local http://minio:9000 ${S3_ACCESS_KEY:-minioadmin} ${S3_SECRET_KEY:-minioadmin_secret};
+      mc mb --ignore-existing local/${S3_BUCKET:-kz-scanner-screenshots};
+      exit 0;
+      "
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-3000}:3000"
+    environment:
+      DATABASE_URL: postgresql://scanner:${POSTGRES_PASSWORD:-scanner_password}@postgres:5432/kz_scanner
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: ${S3_REGION:-kz-astana-1}
+      S3_BUCKET: ${S3_BUCKET:-kz-scanner-screenshots}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin_secret}
+      S3_FORCE_PATH_STYLE: "true"
+      MRP_KZT: ${MRP_KZT:-4325}
+      RATE_LIMIT_PER_IP_PER_DAY: ${RATE_LIMIT_PER_IP_PER_DAY:-3}
+      SCAN_CACHE_TTL_MINUTES: ${SCAN_CACHE_TTL_MINUTES:-60}
+      IP_HASH_SALT: ${IP_HASH_SALT:-change-this-random-salt-in-production}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - db_net
+      - queue_net
+      - storage_net
+
+  finalizer:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    restart: unless-stopped
+    command: ["npx", "tsx", "scripts/finalizer.ts"]
+    environment:
+      DATABASE_URL: postgresql://scanner:${POSTGRES_PASSWORD:-scanner_password}@postgres:5432/kz_scanner
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: ${S3_REGION:-kz-astana-1}
+      S3_BUCKET: ${S3_BUCKET:-kz-scanner-screenshots}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin_secret}
+      S3_FORCE_PATH_STYLE: "true"
+      MRP_KZT: ${MRP_KZT:-4325}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_BASE_URL: ${AI_BASE_URL:-https://api.openai.com/v1}
+      AI_MODEL: ${AI_MODEL:-gpt-4o-mini}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - db_net
+      - queue_net
+      - storage_net
+      - egress_net
+
+  # Изолированный сканер (Playwright): НЕТ доступа к db_net, storage_net, DATABASE_URL, AI_API_KEY
+  scanner:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      REDIS_URL: redis://redis:6379
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+      SCAN_MAX_PAGES: ${SCAN_MAX_PAGES:-15}
+      SCAN_TIMEOUT_MS: ${SCAN_TIMEOUT_MS:-180000}
+      SCAN_REQUEST_DELAY_MS: ${SCAN_REQUEST_DELAY_MS:-1000}
+      SCANNER_USER_AGENT: ${SCANNER_USER_AGENT:-KZRiskScanner/1.0 (+https://example.kz/contacts; contact@example.kz)}
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - queue_net
+      - egress_net
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+
+networks:
+  db_net:
+    internal: true
+  storage_net:
+    internal: true
+  queue_net:
+    internal: true
+  egress_net:
+    driver: bridge
