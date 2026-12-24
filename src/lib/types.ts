@@ -99,6 +99,8 @@ export interface ScannedForm {
   checkboxCount: number;
   checkboxPrechecked: boolean;
   checkboxLabels: string[];
+  /** false when the form is in the page code but not shown to the visitor */
+  isVisible?: boolean;
   hasConsentCheckbox?: boolean;
   consentCheckboxPrechecked?: boolean;
   hasConsentLink: boolean;
@@ -121,6 +123,8 @@ export interface ScannedPage {
   forms: ScannedForm[];
   links: Array<{ href: string; text: string }>;
   telLinks?: string[];
+  /** a language menu exists, but its options are visible only after a click */
+  hasLanguageMenu?: boolean;
   screenshotKey?: string | null;
   screenshotBase64?: string | null;
   hasCartOrCheckout: boolean;
@@ -165,6 +169,8 @@ export interface CrawlArtifact {
   visitedUrls: string[];
   blockedByRobots: string[];
   failedUrls: Array<{ url: string; reason: string }>;
+  /** links that were found but not opened because the page limit was reached */
+  unreadPages?: Array<{ url: string; kind: ScannedPage['kind'] }>;
   tlsInfo: TlsInfo;
   serverGeo: ServerGeoInfo;
   trackersFound: TrackerInfo[];

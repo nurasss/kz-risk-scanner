@@ -41,16 +41,34 @@ function isSameSiteUrl(candidateUrl: string, baseUrl: string): boolean {
   }
 }
 
-function classifyPageKind(urlStr: string, linkText = ''): ScannedPage['kind'] {
-  const combined = `${urlStr} ${linkText}`.toLowerCase();
-  if (/\.pdf(\?|$)/i.test(urlStr)) return 'pdf';
+export function classifyPageKind(urlStr: string, linkText = ''): ScannedPage['kind'] {
+  const text = linkText.replace(/\s+/g, ' ').trim().toLowerCase();
+  let path = urlStr.toLowerCase();
+  try {
+    path = decodeURIComponent(new URL(urlStr).pathname).toLowerCase();
+  } catch {
+    // keep the raw string
+  }
+  const combined = `${path} ${text}`;
+  if (/\.pdf$/i.test(path)) return 'pdf';
   if (/consent|soglasie|согласи|келісім/.test(combined)) return 'consent';
-  if (/privacy|policy|politika|политик|конфиденциал|құпиялылық|персональн/.test(combined)) return 'privacy';
-  if (/offer|oferta|terms|dogovor|оферт|договор|условия|шарт/.test(combined)) return 'offer';
-  if (/delivery|shipping|dostavk|доставк|жеткізу|оплат|return|возврат|қайтару/.test(combined)) return 'delivery';
-  if (/contact|kontakt|контакт|байланыс|about|о-нас|компани/.test(combined)) return 'contacts';
-  if (/product|catalog|katalog|shop|tovar|item|service|uslug|тауар|қызмет|товар|услуг|катал/.test(combined)) return 'product';
-  if (/form|zayavk|order|zakaz|callback|заявк|заказ|корзин|cart|checkout/.test(combined)) return 'form';
+  if (/privacy|politika|политик|конфиденциал|құпиялылық|персональн/.test(combined)) return 'privacy';
+  // Contract pages only: «/offers/smartfony» and «Условия возврата» are not a public offer.
+  if (
+    /oferta|public-?offer|offer-?contract|dogovor|(^|\/)terms|agreement|soglashenie/.test(path) ||
+    /оферт|публичн[а-яё]*\s+договор|договор\s+купли|пользовательск[а-яё]*\s+соглашени|условия\s+(продажи|покупки|использования)|жария\s+шарт/.test(text)
+  ) {
+    return 'offer';
+  }
+  if (/delivery|shipping|dostavk|доставк|жеткізу|оплат|return|vozvrat|возврат|қайтару/.test(combined)) return 'delivery';
+  if (
+    /contact|kontakt|rekvizit|\/(stores?|shops?|filial[a-z]*|branches|address(es)?|adresa?)(\/|$)/.test(path) ||
+    /контакт|байланыс|реквизит|адреса|филиал|^магазины|пункты\s+выдачи|наши\s+магазины|дүкендер/.test(text)
+  ) {
+    return 'contacts';
+  }
+  if (/form|zayavk|feedback|callback|checkout|(^|\/)(cart|order|zakaz)/.test(path) || /заявк|обратн[а-яё]*\s+(связь|звонок)|написать\s+нам|корзин/.test(text)) return 'form';
+  if (/product|catalog|katalog|tovar|item|service|uslug|offers?\/|тауар|қызмет|товар|услуг|катал/.test(combined)) return 'product';
   return 'other';
 }
 
@@ -67,6 +85,25 @@ function pagePriority(kind: ScannedPage['kind']): number {
     case 'pdf': return 65;
     default: return 30;
   }
+}
+
+/** One section of a big site must not use up all 15 pages before contacts and the contract are read. */
+const MAX_PER_KIND: Partial<Record<ScannedPage['kind'], number>> = {
+  privacy: 2,
+  consent: 2,
+  offer: 3,
+  contacts: 3,
+  delivery: 2,
+  form: 2,
+  product: 3,
+};
+
+/** Breaks ties inside one kind: the public contract goes before the loyalty programme rules. */
+function linkBonus(kind: ScannedPage['kind'], urlStr: string, linkText: string): number {
+  const s = `${urlStr} ${linkText}`.toLowerCase();
+  if (kind === 'offer' && /публичн[а-яё]*\s+договор|publichn|oferta|публичн[а-яё]*\s+оферт|купли/.test(s)) return 1;
+  if (kind === 'contacts' && /contact|kontakt|контакт|rekvizit|реквизит/.test(s)) return 1;
+  return 0;
 }
 
 function detectTrackers(html: string): TrackerInfo[] {
@@ -150,6 +187,7 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
   hasCartOrCheckout: boolean;
   hasKazakhVersionLink: boolean;
   hasRussianVersionLink: boolean;
+  hasLanguageMenu: boolean;
 }> {
   return page.evaluate(
     ({ pageUrl, foreignPatterns }) => {
@@ -303,8 +341,13 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
 
         const submitsOverHttp = pageUrl.startsWith('http://') || rawAction.startsWith('http://');
 
+        const rect = el.getBoundingClientRect();
+        const isVisible =
+          rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden' && el.getClientRects().length > 0;
+
         return {
           pageUrl,
+          isVisible,
           action: rawAction,
           method,
           fields,
@@ -408,9 +451,18 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
 
       // Strict language switcher detection: NEVER match ".kz" in the domain hostname!
       // Language switchers are often buttons or <option>, not links.
-      const langLabels = Array.from(
-        document.querySelectorAll('button, [role="button"], select option, [data-lang]')
-      ).map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase());
+      const langLabels = Array.from(document.querySelectorAll('button, [role="button"], option, [data-lang], span, div, li, p, a'))
+        .filter((el) => el.children.length === 0 || /^(BUTTON|OPTION)$/.test(el.tagName))
+        .map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase())
+        .filter((t) => t.length > 0 && t.length <= 16);
+      // «Рус ▾» or an aria-label «Выбор языка»: the list of languages opens only after a click.
+      const hasLanguageMenu =
+        Boolean(document.querySelector('link[rel="alternate"][hreflang^="kk"], link[rel="alternate"][hreflang^="kz"]')) ||
+        Array.from(document.querySelectorAll('button, [role="button"], [aria-haspopup]')).some((el) => {
+          const label = `${el.getAttribute('aria-label') || ''} ${el.getAttribute('title') || ''}`.toLowerCase();
+          const t = (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase();
+          return /language|язык|тіл/.test(label) || /^(рус|ru|русский|қаз|kz|eng|en)$/.test(t);
+        });
       const KZ_LABEL_RE = /^(қаз|қазақша|қазақ тілі|қз|каз|казахский|kz|kaz|kk|kazakh)$/;
       const RU_LABEL_RE = /^(рус|русский|русский язык|ру|ru|rus|russian)$/;
 
@@ -452,6 +504,7 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
         hasCartOrCheckout,
         hasKazakhVersionLink,
         hasRussianVersionLink,
+        hasLanguageMenu,
       };
     },
     {
@@ -579,7 +632,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
       return route.continue();
     });
 
-    let productCount = 0;
+    const readPerKind = new Map<ScannedPage['kind'], number>();
 
     while (queue.length > 0 && pages.length < maxPages) {
       if (Date.now() - startedAtMs >= timeoutMs - 5000) {
@@ -590,6 +643,10 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
       queue.sort((a, b) => b.priority - a.priority);
       const item = queue.shift()!;
       if (visitedSet.has(item.url)) continue;
+
+      if ((readPerKind.get(item.kind) ?? 0) >= (MAX_PER_KIND[item.kind] ?? Infinity)) {
+        continue;
+      }
 
       if (!isPathAllowedByRobots(robotsRules, item.url)) {
         blockedByRobots.push(item.url);
@@ -670,7 +727,16 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
 
         const statusCode = response?.status() ?? preflightStatus ?? 200;
 
+        // The same page reached by another address (redirect, http/https, www) must not count twice.
+        if (pages.some((p) => p.finalUrl === finalUrl)) {
+          visitedSet.add(finalUrl);
+          continue;
+        }
+        visitedSet.add(finalUrl);
+
         await page.waitForTimeout(700);
+        // Stores, prices and contacts often load after the page itself.
+        await page.waitForLoadState('networkidle', { timeout: 4000 }).catch(() => undefined);
 
         const data = await extractPageData(page, finalUrl);
         for (const tr of detectTrackers(data.html)) {
@@ -712,8 +778,10 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
           hasCartOrCheckout: data.hasCartOrCheckout,
           hasKazakhVersionLink: data.hasKazakhVersionLink,
           hasRussianVersionLink: data.hasRussianVersionLink,
+          hasLanguageMenu: data.hasLanguageMenu,
           isPdf: false,
         });
+        readPerKind.set(item.kind, (readPerKind.get(item.kind) ?? 0) + 1);
 
         const progressPct = Math.min(70, Math.round(10 + (pages.length / maxPages) * 60));
         await options.onProgress?.(progressPct, `Просмотрено страниц: ${pages.length}/${maxPages}`);
@@ -731,11 +799,8 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
             if (queuedSet.has(cleanUrl) || visitedSet.has(cleanUrl)) continue;
 
             const kind = classifyPageKind(cleanUrl, link.text);
-            if (kind === 'product' && productCount >= 3) continue;
-            if (kind === 'product') productCount++;
-
             queuedSet.add(cleanUrl);
-            queue.push({ url: cleanUrl, kind, priority: pagePriority(kind) });
+            queue.push({ url: cleanUrl, kind, priority: pagePriority(kind) + linkBonus(kind, cleanUrl, link.text) });
           } catch {
             // ignore invalid link
           }
@@ -756,6 +821,8 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
     if (browser) await browser.close();
   }
 
+  const unreadPages = queue.filter((q) => !visitedSet.has(q.url)).map((q) => ({ url: q.url, kind: q.kind }));
+
   const readable = pages.filter((p) => p.statusCode > 0 && p.statusCode < 400);
   const consentPage = readable.find((p) => p.kind === 'consent');
   const policyPage = readable.find((p) => p.kind === 'privacy');
@@ -773,6 +840,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
     visitedUrls: pages.map((p) => p.finalUrl || p.url),
     blockedByRobots,
     failedUrls,
+    unreadPages,
     tlsInfo,
     serverGeo,
     trackersFound: Array.from(trackerMap.values()),

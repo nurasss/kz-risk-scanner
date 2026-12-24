@@ -146,6 +146,9 @@ function checkPd1(artifact: CrawlArtifact): CheckResult {
 
   let clarifyMatch: { form: ScannedForm; page: ScannedPage; reason: string; quote: string } | null = null;
 
+  // Forms the visitor really sees go first; a hidden form alone is not proof.
+  pdForms.sort((a, b) => Number(b.form.isVisible !== false) - Number(a.form.isVisible !== false));
+
   for (const { form, page } of pdForms) {
     const text = form.surroundingText;
     // Check ONLY consent-related checkboxes (ignore "Remember me", newsletter, etc.)
@@ -166,6 +169,19 @@ function checkPd1(artifact: CrawlArtifact): CheckResult {
       /(нажимая\s+кнопку|отправляя\s+форму|нажимая\s+«|нажимая\s+"|түймені\s+басу|отправляя\s+заявку|продолжая,\s*вы\s+соглаша)/i.test(
         text
       );
+
+    const hasAcceptChoice = /(^|\s)(не\s+)?(принимаю|қабылдаймын)(\s|$)/i.test(text);
+    if (!hasConsentCheckbox && !hasConsentWords && !form.hasConsentLink && (form.isVisible === false || hasAcceptChoice)) {
+      clarifyMatch ??= {
+        form,
+        page,
+        reason: hasAcceptChoice
+          ? 'В форме есть выбор «Принимаю / Не принимаю», но не видно, с чем соглашается посетитель.'
+          : 'В коде страницы есть скрытая форма без согласия на обработку данных. Проверьте, показывается ли она посетителям.',
+        quote: form.snippet,
+      };
+      continue;
+    }
 
     // Risk: no consent checkbox AND no consent words/link near (or right below) form
     if (!hasConsentCheckbox && !hasConsentWords && !form.hasConsentLink) {
@@ -397,6 +413,21 @@ function checkPd8(artifact: CrawlArtifact): CheckResult {
   });
 }
 
+/** Contacts or the contract exist on the site but were not opened: silence proves nothing. */
+function hasUnreadPages(artifact: CrawlArtifact, kinds: ScannedPage['kind'][]): boolean {
+  const readable = getReadablePages(artifact);
+  return kinds.some(
+    (kind) =>
+      !readable.some((p) => p.kind === kind) && (artifact.unreadPages || []).some((p) => p.kind === kind)
+  );
+}
+
+function hasStillLoadingContacts(artifact: CrawlArtifact): boolean {
+  return getReadablePages(artifact).some(
+    (p) => p.kind === 'contacts' && /(загружаем|загрузка|идёт\s+загрузка|жүктелуде|loading)\S*/i.test(p.text)
+  );
+}
+
 function hasFailedContactsPage(artifact: CrawlArtifact): boolean {
   const contactsFailedInPages = artifact.pages.some(
     (p) => p.kind === 'contacts' && (p.statusCode === 0 || p.statusCode >= 400)
@@ -443,6 +474,13 @@ function checkPp1(artifact: CrawlArtifact): CheckResult {
     if (hasFailedContactsPage(artifact)) {
       return makeResult('pp-1', 'cannot_verify', {
         summary: 'Страница «Контакты» не открылась или вернула ошибку сервера — проверить сведения о продавце невозможно.',
+        pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+        pagesChecked: artifact.visitedUrls,
+      });
+    }
+    if (hasUnreadPages(artifact, ['contacts']) || hasStillLoadingContacts(artifact)) {
+      return makeResult('pp-1', 'cannot_verify', {
+        summary: 'Страница с адресами и телефонами есть, но прочитать её полностью не удалось.',
         pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
         pagesChecked: artifact.visitedUrls,
       });
@@ -505,8 +543,10 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
   const combined = readable.map((p) => `${p.text} ${p.links.map((l) => l.href).join(' ')}`).join(' \n ');
   const contactsPage = readable.find((p) => p.kind === 'contacts') || readable[0];
 
+  // A contact, a link or the body itself — not just the name of the consumer protection law.
   const authorityRegex =
-    /(комитет\s+по\s+защите\s+прав\s+потребителей|защит[а-яё]*\s+прав\s+потребителей|eotinish|gov\.kz\/memleket\/entities\/mti|qaztutynushy|тұтынушылардың\s+құқықтарын\s+қорғау)/i;
+    /((комитет|департамент|управлени|инспекци|орган)[а-яё]*[^.]{0,80}защит[а-яё]*\s+прав\s+потребителей|защит[а-яё]*\s+прав\s+потребителей[^.]{0,80}(уполномоченн[а-яё]*\s+орган|комитет|департамент)|eotinish|gov\.kz\/memleket\/entities\/(mti|kzpp)|qaztutynushy|(комитет|департамент|уәкілетті\s+орган)[^.]{0,80}тұтынушылардың\s+құқықтарын\s+қорғау|тұтынушылардың\s+құқықтарын\s+қорғау[^.]{0,80}(комитет|департамент|уәкілетті))/i;
+  const lawMentionRegex = /(защит[а-яё]*\s+прав\s+потребителей|тұтынушылардың\s+құқықтарын\s+қорғау)/i;
   const match = combined.match(authorityRegex);
 
   if (!match) {
@@ -515,6 +555,22 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
         summary: 'Страница «Контакты» вернула ошибку — проверить раздел о защите прав потребителей невозможно.',
         pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
         pagesChecked: artifact.visitedUrls,
+      });
+    }
+    if (hasUnreadPages(artifact, ['contacts', 'offer'])) {
+      return makeResult('pp-2', 'cannot_verify', {
+        summary: 'Договор или страница контактов есть, но не были прочитаны, поэтому сведения о госоргане проверить не удалось.',
+        pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+        pagesChecked: artifact.visitedUrls,
+      });
+    }
+    if (lawMentionRegex.test(combined)) {
+      const page = readable.find((p) => lawMentionRegex.test(p.text)) || contactsPage;
+      return makeResult('pp-2', 'clarify', {
+        summary: 'Закон о защите прав потребителей упомянут, но контактов уполномоченного органа или ссылки на его сайт не видно.',
+        pageUrl: page?.finalUrl || artifact.normalizedUrl,
+        quote: page ? extractSnippetAround(page.text, lawMentionRegex, 80) : null,
+        screenshotKey: page?.screenshotKey || null,
       });
     }
     return makeResult('pp-2', 'risk', {
@@ -526,20 +582,20 @@ function checkPp2(artifact: CrawlArtifact): CheckResult {
   }
 
   const hasRightToCourt = /(в\s+суд|обратиться\s+в\s+уполномоченн|досудебн|сотқа\s+жүгіну)/i.test(combined);
-  const fullText = readable.map((p) => p.text).join(' ');
-  const quote = extractSnippetAround(fullText, authorityRegex, 80);
+  const authorityPage = readable.find((p) => authorityRegex.test(p.text)) || contactsPage;
+  const quote = authorityPage ? extractSnippetAround(authorityPage.text, authorityRegex, 80) : null;
 
   if (!hasRightToCourt) {
     return makeResult('pp-2', 'clarify', {
       summary: 'Ссылка или упоминание уполномоченного органа есть, но не сказано о праве обратиться туда или в суд.',
-      pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+      pageUrl: authorityPage?.finalUrl || artifact.normalizedUrl,
       quote,
-      screenshotKey: contactsPage?.screenshotKey || null,
+      screenshotKey: authorityPage?.screenshotKey || null,
     });
   }
 
   return makeResult('pp-2', 'ok', {
-    pageUrl: contactsPage?.finalUrl || artifact.normalizedUrl,
+    pageUrl: authorityPage?.finalUrl || artifact.normalizedUrl,
     quote,
   });
 }
@@ -568,6 +624,14 @@ function checkPp3(artifact: CrawlArtifact): CheckResult {
     return makeResult('pp-3', 'ok', {
       pageUrl: targetPages[0]?.finalUrl || artifact.normalizedUrl,
       quote: `Найдены оба языка (kz-буквы: ${lang.kzLettersCount}, ru-слова: ${lang.ruWordsCount})`,
+    });
+  }
+
+  const hasMenu = readable.some((p) => p.hasLanguageMenu);
+  if (hasMenu && !(lang.dominant === 'kk' ? hasRuSwitcher : hasKzSwitcher)) {
+    return makeResult('pp-3', 'clarify', {
+      summary: 'На сайте есть меню выбора языка, но вторую версию карточек сканер не открывал. Проверьте, переведены ли описания.',
+      pageUrl: targetPages[0]?.finalUrl || artifact.normalizedUrl,
     });
   }
 

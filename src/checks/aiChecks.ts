@@ -194,7 +194,8 @@ function fallbackPd2(text: string): RawAiOutput {
 
   if (!hasOwner || !hasBinIin || !hasDataList) {
     const missing = [
-      !hasOwner || !hasBinIin ? 'названия и БИН/ИИН владельца' : null,
+      !hasOwner ? 'названия владельца' : null,
+      !hasBinIin ? 'БИН/ИИН владельца' : null,
       !hasDataList ? 'перечня собираемых данных' : null,
     ]
       .filter(Boolean)
@@ -279,7 +280,7 @@ function fallbackPp5(offerText: string): RawAiOutput {
 }
 
 const SUPERLATIVE_REGEX =
-  /(?<![а-яёәғқңөұүһіa-z0-9])(лучш(?:ий|ая|ее|ие)|№\s*1|номер\s+один|лидер\s+рынка|самый\s+крупный|крупнейший|единственный\s+в\s+(?:казахстане|рк|мире)|абсолютн[а-яё]+\s+лидер)(?![а-яёәғқңөұүһіa-z0-9])/i;
+  /(?<![а-яёәғқңөұүһіa-z0-9])(лучш(?:ий|ая|ее|ие)|№\s*1(?![./-]?\d)|номер\s+один|лидер\s+рынка|самый\s+крупный|крупнейший|единственный\s+в\s+(?:казахстане|рк|мире)|абсолютн[а-яё]+\s+лидер)(?![а-яёәғқңөұүһіa-z0-9])/i;
 
 function fallbackRk2(combinedText: string): RawAiOutput {
   const match = combinedText.match(SUPERLATIVE_REGEX);
@@ -332,7 +333,10 @@ export async function runAiChecks(artifact: CrawlArtifact): Promise<CheckResult[
 
   // ---- ПД-2: Состав согласия ----
   {
-    const consentPage = readablePages.find((p) => p.kind === 'consent');
+    // The consent is often written inside the privacy policy.
+    const consentPage =
+      readablePages.find((p) => p.kind === 'consent') ||
+      readablePages.find((p) => p.kind === 'privacy' && /соглас|келісім/i.test(p.text));
     if (!hasPdForms) {
       results.push(
         finalizeAiResult(
@@ -438,7 +442,12 @@ ${redacted}
         )
       );
     } else {
-      const offerPage = readablePages.find((p) => p.kind === 'offer');
+      const offerPages = readablePages.filter((p) => p.kind === 'offer');
+      // Loyalty programme rules are not the terms of purchase.
+      const offerPage =
+        offerPages.find((p) => /купл[а-яё]*\s*-?\s*продаж|(заказ|оплат|покупк)[а-яё]*\s+товар|сатып\s+алу/i.test(p.text)) ||
+        offerPages.find((p) => !/программ[а-яё]*\s+лояльности/i.test(p.text));
+      const onlyLoyalty = !offerPage && offerPages.length > 0;
       const hasCart = readablePages.some((p) => p.hasCartOrCheckout);
 
       if (!offerPage || !offerPage.text.trim()) {
@@ -446,9 +455,11 @@ ${redacted}
           finalizeAiResult(
             'pp-5',
             {
-              status: hasCart ? 'risk' : 'clarify',
+              status: hasCart && !onlyLoyalty ? 'risk' : 'clarify',
               quote: null,
-              explanation: hasCart
+              explanation: onlyLoyalty
+                ? 'Найдены только правила программы лояльности. Условия договора купли-продажи на просмотренных страницах не видны.'
+                : hasCart
                 ? 'На сайте есть корзина или оплата, но не найдены условия договора (публичной оферты).'
                 : 'На просмотренных страницах не найдены условия договора (публичной оферты).',
               mode: 'fallback',

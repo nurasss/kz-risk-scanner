@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { runAllChecks, selectTopThree } from '../src/checks';
 import { hasBareCityAddress } from '../src/checks/codeChecks';
-import { describeLoadError } from '../src/lib/crawler';
+import { classifyPageKind, crawlSite, describeLoadError } from '../src/lib/crawler';
 import { verifyQuoteOnText } from '../src/lib/evidence';
 import { detectTextLanguages } from '../src/lib/lang';
 import { redactPiiForAi } from '../src/lib/redact';
@@ -651,5 +651,106 @@ describe('Regression tests for round 3', () => {
   it('never shows raw browser errors to the user', () => {
     const msg = describeLoadError(new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://x/\nCall log:\n\u001b[2m - navigating'));
     assert.equal(msg, 'сервер отклонил соединение');
+  });
+});
+
+describe('Pilot on live sites: errors must not come back', () => {
+  /** Serves a small copy of a site structure and scans it with the real browser. */
+  async function scan(t: { skip: (m: string) => void }, siteType: 'shop' | 'service', pages: Record<string, string>) {
+    const { chromium } = await import('playwright');
+    const fs = await import('node:fs');
+    if (!fs.existsSync(chromium.executablePath())) {
+      t.skip('Chromium binary not installed in this environment');
+      return null;
+    }
+    const http = await import('node:http');
+    const server = http.createServer((req, res) => {
+      const body = pages[(req.url || '/').split('?')[0]];
+      res.writeHead(body ? 200 : 404, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body>${body || 'нет страницы'}</body></html>`);
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    try {
+      const artifact = await crawlSite({
+        url: `http://127.0.0.1:${port}/`, siteType, isLicensed: false, requestDelayMs: 0, allowPrivate: true, takeScreenshots: false,
+      });
+      const results = await runAllChecks(artifact);
+      return { artifact, get: (id: string) => results.find((r) => r.checkId === id)! };
+    } finally {
+      server.close();
+    }
+  }
+
+  it('classifies store lists, catalogue «offers» and return terms correctly', () => {
+    const k = (path: string, text = '') => classifyPageKind(`https://site.kz${path}`, text);
+    assert.equal(k('/offers/smartfony/honor/', 'Honor'), 'product');
+    assert.equal(k('/info/publichnyy-dogovor.php', 'Публичный договор'), 'offer');
+    assert.equal(k('/public-offer-contract', 'Документы'), 'offer');
+    assert.equal(k('/about/shops/', 'Адреса и телефоны'), 'contacts');
+    assert.equal(k('/stores', 'Магазины'), 'contacts');
+    assert.equal(k('/info/usloviya-vozvrata-i-obmena/', 'Условия возврата и обмена'), 'delivery');
+    assert.equal(k('/about/feedback/', 'Написать нам'), 'form');
+    assert.equal(k('/kz/about/press_center/news/9732', 'Жаңалық'), 'other');
+  });
+
+  it('big shop: 20 catalogue «offers» do not push out the contract and contacts', async (t) => {
+    const footer = '<a href="/about/shops/">Адреса и телефоны</a> <a href="/info/publichnyy-dogovor.php">Публичный договор</a> <a href="/info/privacy_policy/">Политика конфиденциальности</a>';
+    const offers = Array.from({ length: 20 }, (_, i) => `/offers/smartfony/b${i}/`);
+    const pages: Record<string, string> = {
+      '/': `<p>Смартфоны и техника, доставка, цена 39 990 ₸ В корзину</p>${offers.map((o) => `<a href="${o}">Смартфоны</a>`).join(' ')}
+        <form style="display:none"><input name="n" placeholder="Имя"><input type="tel" placeholder="Телефон"><label><input type="radio" name="a">Принимаю</label> <label><input type="radio" name="a">Не принимаю</label></form>${footer}`,
+      '/about/shops/': `<a href="/about/shops/9/">Алматы</a>${footer}`,
+      '/about/shops/9/': `<p>г. Алматы, пр. Абая 10. Телефон +7 727 111 22 33. Режим работы 10:00-20:00</p>${footer}`,
+      '/info/publichnyy-dogovor.php': `<p>Публичный договор купли-продажи. ТОО «Тест». Оплата является акцептом, договор считается заключенным с момента оплаты. По Закону о защите прав потребителей можно обратиться в уполномоченный орган в сфере защиты прав потребителей или в суд.</p>${footer}`,
+      '/info/privacy_policy/': `<p>Политика. ТОО «Тест». Использование сайта означает согласие. Перечень персональных данных: имя, телефон. Закон Республики Казахстан.</p>${footer}`,
+    };
+    for (const o of offers) pages[o] = `<p>Смартфоны, цена 50 000 ₸</p>${footer}`;
+    const r = await scan(t, 'shop', pages);
+    if (!r) return;
+    assert.notEqual(r.get('pp-1').status, 'risk');
+    assert.equal(r.get('pp-2').status, 'ok');
+    assert.equal(r.get('pp-5').status, 'ok');
+    assert.equal(r.get('pd-1').status, 'clarify');
+    assert.match(r.get('pd-2').summary, /БИН/);
+    assert.ok(r.artifact.pages.filter((p) => p.url.includes('/offers/')).length <= 3);
+    assert.equal(new Set(r.artifact.visitedUrls).size, r.artifact.visitedUrls.length);
+  });
+
+  it('shop with a language menu and store list loaded by script', async (t) => {
+    const nav = '<button aria-label="Выбор языка">Рус</button> <a href="/stores">Магазины</a> <a href="/public-offer-contract">Документы</a>';
+    const r = await scan(t, 'shop', {
+      '/': `${nav}<p>Интернет-магазин книг и игрушек, доставка, цена 4 950 ₸, корзина, контакты</p>`,
+      '/stores': `${nav}<div id="s">Загружаем магазины...</div><script>setTimeout(()=>{document.getElementById('s').textContent='Магазин: улица Гоголя, 58. +7 707 433 86 54. Ежедневно'},1500);fetch('/x')</script>`,
+      '/public-offer-contract': `${nav}<p>Правила программы лояльности. Акцептом является регистрация в программе лояльности.</p>`,
+    });
+    if (!r) return;
+    assert.equal(r.get('pp-3').status, 'clarify');
+    assert.notEqual(r.get('pp-1').status, 'risk');
+    assert.equal(r.get('pp-5').status, 'clarify');
+  });
+
+  it('language switcher made of plain text blocks', async (t) => {
+    const r = await scan(t, 'service', {
+      '/': '<div class="l"><span>Қаз</span> <span>Рус</span></div><p>Наша компания создаёт услуги, доставка, контакты и цена для вас</p>',
+    });
+    if (!r) return;
+    assert.equal(r.get('pp-3').status, 'clarify');
+  });
+
+  it('mentioning the consumer law is not a contact of the authority', async () => {
+    const a = makeBaseArtifact();
+    const page = { ...a.pages[0], text: 'Қызметтер B2C форматында көрсетіледі және тұтынушылардың құқықтарын қорғау туралы заңнамамен реттеледі.' };
+    const res = await runAllChecks({ ...a, pages: [page] });
+    assert.equal(res.find((r) => r.checkId === 'pp-2')?.status, 'clarify');
+  });
+
+  it('a licence number is not «№1»', async () => {
+    const a = makeBaseArtifact();
+    const get = async (text: string) =>
+      (await runAllChecks({ ...a, pages: [{ ...a.pages[0], text }] })).find((r) => r.checkId === 'rk-2')?.status;
+    assert.equal(await get('Банковская лицензия №1.1.601.130 от 13.07.2026 выдана агентством.'), 'ok');
+    assert.equal(await get('Мы магазин № 1 в городе, приходите к нам.'), 'clarify');
   });
 });
