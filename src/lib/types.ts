@@ -135,6 +135,8 @@ export interface TlsInfo {
   validTo: string | null;
   daysRemaining: number | null;
   issuer: string | null;
+  /** false when the certificate chain or host name could not be verified */
+  trusted?: boolean;
   error?: string;
 }
 

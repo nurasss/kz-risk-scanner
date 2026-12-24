@@ -44,6 +44,7 @@ export async function inspectTlsCertificate(urlStr: string): Promise<TlsInfo> {
             validTo: validToDate.toISOString(),
             daysRemaining,
             issuer,
+            trusted: socket.authorized,
           });
         } catch (err) {
           resolve({

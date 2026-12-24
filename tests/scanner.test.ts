@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { runAllChecks, selectTopThree } from '../src/checks';
+import { hasBareCityAddress } from '../src/checks/codeChecks';
+import { describeLoadError } from '../src/lib/crawler';
 import { verifyQuoteOnText } from '../src/lib/evidence';
 import { detectTextLanguages } from '../src/lib/lang';
 import { redactPiiForAi } from '../src/lib/redact';
@@ -620,5 +622,34 @@ describe('Checks engine (11 code + 4 AI)', () => {
       assert.equal(byId.get(id)?.status, 'not_applicable');
     }
     assert.equal(byId.get('rk-1')?.status, 'not_applicable');
+  });
+});
+
+describe('Regression tests for round 3', () => {
+  it('recognises a bare address but not delivery phrases', () => {
+    const cities = 'алматы|астана';
+    for (const t of ['Алматы, Абая 10', 'г Астана, Кабанбай батыра 53', 'Алматы, Абая, 10', 'Алматы, Абая 10 +7 701 555 12 34']) assert.equal(hasBareCityAddress(t, cities), true, t);
+    for (const t of ['Доставка по Алматы от 500 тенге', 'Алматы, 2 дня', 'Алматы, Доставка 500 тг', 'Работаем в Алматы с 2010 года', 'Алматы, Пн-Пт 09:00-18:00', 'Алматы, Звоните 8 727 123 45 67'])
+      assert.equal(hasBareCityAddress(t, cities), false, t);
+  });
+
+  it('flags an untrusted certificate in PD-8', async () => {
+    const a = makeBaseArtifact({
+      tlsInfo: { protocol: 'https:', validTo: '2027-06-01T00:00:00.000Z', daysRemaining: 160, issuer: 'self', trusted: false },
+    });
+    assert.equal((await runAllChecks(a)).find((r) => r.checkId === 'pd-8')?.status, 'clarify');
+  });
+
+  it('PP-3 is cannot_verify when every product page failed', async () => {
+    const a = makeBaseArtifact();
+    const home = { ...a.pages[0], text: 'Каталог товаров и доставка. Цена 10 000 тенге. Контакты и оплата.', hasKazakhVersionLink: false, hasRussianVersionLink: false };
+    const product = { ...home, url: 'https://example.kz/tovar1', finalUrl: 'https://example.kz/tovar1', kind: 'product' as const, statusCode: 500, text: 'error' };
+    const res = await runAllChecks({ ...a, pages: [home, product] });
+    assert.equal(res.find((r) => r.checkId === 'pp-3')?.status, 'cannot_verify');
+  });
+
+  it('never shows raw browser errors to the user', () => {
+    const msg = describeLoadError(new Error('page.goto: net::ERR_CONNECTION_REFUSED at http://x/\nCall log:\n\u001b[2m - navigating'));
+    assert.equal(msg, 'сервер отклонил соединение');
   });
 });

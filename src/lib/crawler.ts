@@ -80,6 +80,18 @@ function detectTrackers(html: string): TrackerInfo[] {
   return found;
 }
 
+/** Turns a raw Playwright/network error into one short sentence safe to show in a report. */
+export function describeLoadError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND/i.test(raw)) return 'домен не найден';
+  if (/ERR_CONNECTION_REFUSED|ECONNREFUSED/i.test(raw)) return 'сервер отклонил соединение';
+  if (/ERR_CONNECTION_(RESET|CLOSED)|ECONNRESET/i.test(raw)) return 'сервер разорвал соединение';
+  if (/timeout|ERR_(CONNECTION_)?TIMED_OUT/i.test(raw)) return 'сайт не ответил вовремя';
+  if (/ERR_SSL|ERR_CERT/i.test(raw)) return 'ошибка защищённого соединения';
+  if (/ERR_TOO_MANY_REDIRECTS/i.test(raw)) return 'слишком много перенаправлений';
+  return 'страница не загрузилась';
+}
+
 function sleep(ms: number): Promise<void> {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -395,9 +407,16 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
         Boolean(document.querySelector('[class*="cart" i], [id*="cart" i], [class*="checkout" i]'));
 
       // Strict language switcher detection: NEVER match ".kz" in the domain hostname!
-      const hasKazakhVersionLink = links.some((l) => {
+      // Language switchers are often buttons or <option>, not links.
+      const langLabels = Array.from(
+        document.querySelectorAll('button, [role="button"], select option, [data-lang]')
+      ).map((el) => (el.textContent || '').replace(/\s+/g, ' ').trim().toLowerCase());
+      const KZ_LABEL_RE = /^(қаз|қазақша|қазақ тілі|қз|каз|казахский|kz|kaz|kk|kazakh)$/;
+      const RU_LABEL_RE = /^(рус|русский|русский язык|ру|ru|rus|russian)$/;
+
+      const hasKazakhVersionLink = langLabels.some((t) => KZ_LABEL_RE.test(t)) || links.some((l) => {
         const t = l.text.trim().toLowerCase();
-        if (/^(қаз|қазақша|қз|kz|kaz|kk|kazakh)$/.test(t)) return true;
+        if (KZ_LABEL_RE.test(t)) return true;
         try {
           const u = new URL(l.href);
           if (/^\/(kz|kk|kaz)(\/|$)/i.test(u.pathname)) return true;
@@ -409,9 +428,9 @@ async function extractPageData(page: Page, finalUrl: string): Promise<{
         return false;
       });
 
-      const hasRussianVersionLink = links.some((l) => {
+      const hasRussianVersionLink = langLabels.some((t) => RU_LABEL_RE.test(t)) || links.some((l) => {
         const t = l.text.trim().toLowerCase();
-        if (/^(рус|русский|ру|ru|rus|russian)$/.test(t)) return true;
+        if (RU_LABEL_RE.test(t)) return true;
         try {
           const u = new URL(l.href);
           if (/^\/(ru|rus)(\/|$)/i.test(u.pathname)) return true;
@@ -728,7 +747,7 @@ export async function crawlSite(options: CrawlOptions): Promise<CrawlArtifact> {
         } else {
           failedUrls.push({
             url: item.url,
-            reason: err instanceof Error ? err.message : 'Ошибка загрузки страницы',
+            reason: describeLoadError(err),
           });
         }
       }

@@ -375,6 +375,15 @@ function checkPd8(artifact: CrawlArtifact): CheckResult {
     });
   }
 
+  if (tls.trusted === false) {
+    return makeResult('pd-8', 'clarify', {
+      summary:
+        'Подлинность TLS-сертификата не подтвердилась: он самоподписанный, выдан на другой домен или настроен не полностью. Посетители могут видеть предупреждение браузера.',
+      pageUrl: artifact.normalizedUrl,
+      quote: `Сертификат действителен до: ${tls.validTo}`,
+    });
+  }
+
   if (tls.protocol === 'https:' && tls.error) {
     return makeResult('pd-8', 'cannot_verify', {
       summary: `Не удалось проверить TLS-сертификат: ${tls.error}`,
@@ -396,6 +405,19 @@ function hasFailedContactsPage(artifact: CrawlArtifact): boolean {
   return artifact.failedUrls.some((f) => /contact|kontakt|контакт|байланыс/i.test(f.url));
 }
 
+/**
+ * «Алматы, Абая 10» — адрес, а «доставка по Алматы от 500 тенге» и «Алматы, 2 дня» — нет.
+ * Нужны: запятая после города, название улицы с заглавной буквы и номер дома без единицы измерения.
+ */
+export function hasBareCityAddress(text: string, cities: string): boolean {
+  const street =
+    /^\s*,\s*[А-ЯЁӘҒҚҢӨҰҮҺІA-Z][^\s,]*(?:\s+[^\s\d,]+){0,2},?\s+(?![78][\s(-]+\d{3})\d{1,4}(?!\d|[:.]\d)(?!\s*(?:₸|%|тг|тенге|теңге|kzt|дн|дня|день|мин|час|лет|год|шт|кг|км))/;
+  for (const m of text.matchAll(new RegExp(`(?:${cities})`, 'gi'))) {
+    if (street.test(text.slice(m.index + m[0].length, m.index + m[0].length + 80))) return true;
+  }
+  return false;
+}
+
 function checkPp1(artifact: CrawlArtifact): CheckResult {
   if (artifact.siteType === 'card') return makeResult('pp-1', 'not_applicable');
 
@@ -412,7 +434,7 @@ function checkPp1(artifact: CrawlArtifact): CheckResult {
 
   const hasAddress =
     new RegExp(`г\\.\\s*(${kzCities})`, 'i').test(combined) ||
-    new RegExp(`(${kzCities})[,\\s]+[а-яёәғқңөұүһіa-z0-9\\-\\s]{2,40}\\s+\\d{1,4}`, 'i').test(combined) ||
+    hasBareCityAddress(combined, kzCities) ||
     /(ул\.|улица|пр\.|проспект|мкр\.|микрорайон|дом\s+\d+|д\.\s*\d+|офис\s+\d+|көшесі|даңғылы|мекенжай|үй\s*\d+)/i.test(
       combined
     );
@@ -554,6 +576,14 @@ function checkPp3(artifact: CrawlArtifact): CheckResult {
       summary: 'Переключатель языка найден, но на просмотренных карточках вторая языковая версия переведена не полностью.',
       pageUrl: targetPages[0]?.finalUrl || artifact.normalizedUrl,
       quote: `Обнаружен преимущественно один язык: ${lang.dominant === 'ru' ? 'русский' : 'казахский'}`,
+    });
+  }
+
+  const productPages = artifact.pages.filter((p) => p.kind === 'product');
+  if (productPages.length > 0 && productPages.every((p) => p.statusCode >= 400)) {
+    return makeResult('pp-3', 'cannot_verify', {
+      summary: 'Карточки товаров или услуг не открылись, поэтому язык описаний проверить не удалось.',
+      pagesChecked: artifact.visitedUrls,
     });
   }
 
